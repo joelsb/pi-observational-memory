@@ -127,8 +127,12 @@ type MemoryDetails = {
   fullFold: boolean;
   observations: Observation[];
   reflections: Reflection[];
+  foldThroughEntryId?: string; // fold boundary when the hook moved the cut
+  trigger?: "om-threshold" | "manual" | "pi-native"; // what started the compaction
 }
 ```
+
+`trigger` is `om-threshold` when this package's proactive trigger called `ctx.compact()`, `manual` for `/compact`, and `pi-native` for Pi's own threshold or overflow compaction. Entries written before it was recorded have no `trigger`.
 
 Old V2 memory entry/details formats are ignored.
 

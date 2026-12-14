@@ -133,6 +133,8 @@ export class Runtime {
 	consolidationAbortController: AbortController | undefined;
 	compactInFlight = false;
 	compactHookInFlight = false;
+	/** Set by the proactive trigger just before `ctx.compact()`; the compaction hook reads and clears it to record `details.trigger`. */
+	omCompactRequested = false;
 	resolveFailureNotified = false;
 	lastObserverError: string | undefined;
 	lastReflectorError: string | undefined;

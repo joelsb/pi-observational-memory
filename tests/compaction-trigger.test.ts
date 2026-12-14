@@ -105,6 +105,23 @@ describe("V3 compaction trigger", () => {
 		);
 	});
 
+	it("marks the compaction as its own before calling compact, and clears the mark on error", async () => {
+		const { handler, runtime } = captureHandler({ compactAfterTokens: 3 });
+		let seenAtCompact: unknown;
+		const ctx = fakeCtx([dueBranch], {
+			compact: vi.fn((options: { onError: (error: { message: string }) => void }) => {
+				seenAtCompact = (runtime as any).omCompactRequested;
+				options.onError({ message: "Nothing to compact" });
+			}),
+		});
+
+		handler(agentSettled(), ctx);
+		await vi.runAllTimersAsync();
+
+		expect(seenAtCompact).toBe(true);
+		expect((runtime as any).omCompactRequested).toBe(false);
+	});
+
 	it("skips passive mode", async () => {
 		const { handler, runtime } = captureHandler({ passive: true });
 		const ctx = fakeCtx([dueBranch]);

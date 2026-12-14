@@ -15,7 +15,7 @@ import {
 	type TestEntry,
 } from "./fixtures/session.js";
 
-function setup(args: { entries: TestEntry[]; observationsPoolMaxTokens?: number; compactHookInFlight?: boolean }) {
+function setup(args: { entries: TestEntry[]; observationsPoolMaxTokens?: number; compactHookInFlight?: boolean; omCompactRequested?: boolean; reason?: string }) {
 	let handler: ((event: unknown, ctx: unknown) => Promise<unknown>) | undefined;
 	const pi = {
 		on: vi.fn((eventName: string, cb: typeof handler) => {
@@ -29,6 +29,7 @@ function setup(args: { entries: TestEntry[]; observationsPoolMaxTokens?: number;
 			observationsPoolMaxTokens: args.observationsPoolMaxTokens ?? 20_000,
 		},
 		compactHookInFlight: args.compactHookInFlight ?? false,
+		omCompactRequested: args.omCompactRequested ?? false,
 		observerPromise: new Promise(() => {}),
 		resolveModel: vi.fn(() => {
 			throw new Error("resolveModel must not be called");
@@ -46,6 +47,7 @@ function setup(args: { entries: TestEntry[]; observationsPoolMaxTokens?: number;
 	const run = (firstKeptEntryId = args.entries.at(-1)?.id ?? "missing") => handler!({
 		preparation: { firstKeptEntryId, tokensBefore: 123 },
 		branchEntries: args.entries,
+		reason: args.reason ?? "threshold",
 		signal: undefined,
 	}, ctx);
 	return { pi, runtime, ctx, run };
@@ -157,6 +159,39 @@ describe("V3 compaction hook", () => {
 
 		expect(result).toBeUndefined();
 		expect(runtime.resolveModel).not.toHaveBeenCalled();
+	});
+
+	describe("records what started the compaction in details.trigger", () => {
+		const obs1 = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], tokenCount: 10 });
+		const entries = () => [
+			textCustomMessage("raw-1", "aaaa"),
+			observationsRecordedEntry("om-aaaaaaaaaaaa", { observations: [obs1], coversUpToId: "raw-1" }),
+		];
+
+		it("om-threshold when the package's trigger requested it, and clears the request", async () => {
+			const { run, runtime } = setup({ entries: entries(), omCompactRequested: true, reason: "manual" });
+			const result = await run("raw-1") as any;
+			expect(result.compaction.details.trigger).toBe("om-threshold");
+			expect(runtime.omCompactRequested).toBe(false);
+		});
+
+		it("pi-native for Pi's threshold compaction", async () => {
+			const { run } = setup({ entries: entries(), reason: "threshold" });
+			const result = await run("raw-1") as any;
+			expect(result.compaction.details.trigger).toBe("pi-native");
+		});
+
+		it("manual for /compact", async () => {
+			const { run } = setup({ entries: entries(), reason: "manual" });
+			const result = await run("raw-1") as any;
+			expect(result.compaction.details.trigger).toBe("manual");
+		});
+
+		it("clears the request even when the hook delegates to Pi", async () => {
+			const { run, runtime } = setup({ entries: [textCustomMessage("raw-1", "aaaa")], omCompactRequested: true });
+			expect(await run("raw-1")).toBeUndefined();
+			expect(runtime.omCompactRequested).toBe(false);
+		});
 	});
 
 	it("cancels duplicate in-flight compaction and notifies the UI", async () => {

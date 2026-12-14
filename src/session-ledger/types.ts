@@ -53,6 +53,9 @@ export type ObservationsDroppedEntryData = {
 	coversUpToId: string;
 };
 
+/** What started a compaction written by this package's hook. */
+export type CompactionTrigger = "om-threshold" | "manual" | "pi-native";
+
 export type MemoryDetails = {
 	type: typeof OM_FOLDED;
 	version: 1;
@@ -66,6 +69,8 @@ export type MemoryDetails = {
 	 * for drops and reflections, so it applies exactly what this fold applied.
 	 */
 	foldThroughEntryId?: string;
+	/** What started this compaction; absent on entries written before it was recorded. */
+	trigger?: CompactionTrigger;
 };
 
 export type V3MemoryCustomType =
@@ -155,7 +160,8 @@ export function isMemoryDetails(value: unknown): value is MemoryDetails {
 		value.observations.every(isObservation) &&
 		Array.isArray(value.reflections) &&
 		value.reflections.every(isReflection) &&
-		(value.foldThroughEntryId === undefined || typeof value.foldThroughEntryId === "string")
+		(value.foldThroughEntryId === undefined || typeof value.foldThroughEntryId === "string") &&
+		(value.trigger === undefined || typeof value.trigger === "string")
 	);
 }
 

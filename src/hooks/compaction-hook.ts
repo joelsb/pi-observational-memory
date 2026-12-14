@@ -21,6 +21,7 @@ import {
 	rawTokensAfterIndex,
 	renderSummaryWithBudget,
 	unobservedSourceSpanBefore,
+	type CompactionTrigger,
 	type Entry,
 	type UnobservedSourceSpan,
 } from "../session-ledger/index.js";
@@ -156,6 +157,19 @@ function debugContext(runtime: Runtime, ctx: ExtensionContext): DebugLogContext 
 	};
 }
 
+/**
+ * What started this compaction: this package's proactive trigger, a manual
+ * `/compact`, or Pi's own threshold/overflow compaction. Pi reports
+ * extension-requested `ctx.compact()` as reason `manual`, so the trigger's
+ * request flag decides first. Reading clears the flag.
+ */
+export function consumeCompactionTrigger(runtime: Runtime, reason: string | undefined): CompactionTrigger {
+	const requested = runtime.omCompactRequested === true;
+	runtime.omCompactRequested = false;
+	if (requested) return "om-threshold";
+	return reason === "manual" ? "manual" : "pi-native";
+}
+
 async function handleCompaction(pi: ExtensionAPI, event: SessionBeforeCompactEvent, ctx: ExtensionContext, runtime: Runtime) {
 	const { preparation, branchEntries } = event;
 	const { firstKeptEntryId, tokensBefore } = preparation;
@@ -164,6 +178,7 @@ async function handleCompaction(pi: ExtensionAPI, event: SessionBeforeCompactEve
 	const maxRetainedTokens = resolveCompactionMaxRetainedTokens(runtime.config, contextWindow);
 	const summaryMaxTokens = resolveCompactionSummaryMaxTokens(runtime.config, contextWindow);
 	const reason = (event as { reason?: string }).reason;
+	const trigger = consumeCompactionTrigger(runtime, reason);
 	let resolution = resolveCompactionCut(entries, firstKeptEntryId, { maxRetainedTokens, reason });
 
 	// The background observer is behind Pi's cut. Rather than retaining the
@@ -283,7 +298,7 @@ async function handleCompaction(pi: ExtensionAPI, event: SessionBeforeCompactEve
 			summary,
 			firstKeptEntryId: resolution.cut.firstKeptEntryId,
 			tokensBefore,
-			details: projection.details,
+			details: { ...projection.details, trigger },
 		},
 	};
 }

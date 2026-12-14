@@ -82,12 +82,15 @@ export function maybeTriggerCompaction(runtime: Runtime, ctx: CompactionTriggerC
 					);
 					return;
 				}
+				runtime.omCompactRequested = true;
 				ctx.compact({
 					onComplete: () => {
+						runtime.omCompactRequested = false;
 						runtime.compactInFlight = false;
 						if (hasUI) ui?.notify("Observational memory: compaction complete", "info");
 					},
 					onError: (error: { message: string }) => {
+						runtime.omCompactRequested = false;
 						runtime.compactInFlight = false;
 						if (error.message === "Compaction cancelled") {
 							// We already notified the user with the real reason before returning { cancel: true }.
@@ -97,6 +100,7 @@ export function maybeTriggerCompaction(runtime: Runtime, ctx: CompactionTriggerC
 					},
 				});
 			} catch (error) {
+				runtime.omCompactRequested = false;
 				runtime.compactInFlight = false;
 				const msg = error instanceof Error ? error.message : String(error);
 				if (hasUI) ui?.notify(`Observational memory: compact threw: ${msg}`, "error");

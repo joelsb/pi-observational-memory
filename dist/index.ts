@@ -324,7 +324,7 @@ function isObservationsDroppedData(value) {
 }
 function isMemoryDetails(value) {
   if (!isPlainRecord(value)) return false;
-  return value.type === OM_FOLDED && value.version === 1 && typeof value.fullFold === "boolean" && Array.isArray(value.observations) && value.observations.every(isObservation) && Array.isArray(value.reflections) && value.reflections.every(isReflection) && (value.foldThroughEntryId === void 0 || typeof value.foldThroughEntryId === "string");
+  return value.type === OM_FOLDED && value.version === 1 && typeof value.fullFold === "boolean" && Array.isArray(value.observations) && value.observations.every(isObservation) && Array.isArray(value.reflections) && value.reflections.every(isReflection) && (value.foldThroughEntryId === void 0 || typeof value.foldThroughEntryId === "string") && (value.trigger === void 0 || typeof value.trigger === "string");
 }
 function isObservationsRecordedEntry(entry) {
   return entry.type === "custom" && entry.customType === OM_OBSERVATIONS_RECORDED && isObservationsRecordedData(entry.data);
@@ -1029,12 +1029,15 @@ function maybeTriggerCompaction(runtime, ctx) {
           );
           return;
         }
+        runtime.omCompactRequested = true;
         ctx.compact({
           onComplete: () => {
+            runtime.omCompactRequested = false;
             runtime.compactInFlight = false;
             if (hasUI) ui?.notify("Observational memory: compaction complete", "info");
           },
           onError: (error) => {
+            runtime.omCompactRequested = false;
             runtime.compactInFlight = false;
             if (error.message === "Compaction cancelled") {
               return;
@@ -1043,6 +1046,7 @@ function maybeTriggerCompaction(runtime, ctx) {
           }
         });
       } catch (error) {
+        runtime.omCompactRequested = false;
         runtime.compactInFlight = false;
         const msg = error instanceof Error ? error.message : String(error);
         if (hasUI) ui?.notify(`Observational memory: compact threw: ${msg}`, "error");
@@ -1975,6 +1979,12 @@ function debugContext(runtime, ctx) {
     runId: `compaction-${Date.now().toString(36)}`
   };
 }
+function consumeCompactionTrigger(runtime, reason) {
+  const requested = runtime.omCompactRequested === true;
+  runtime.omCompactRequested = false;
+  if (requested) return "om-threshold";
+  return reason === "manual" ? "manual" : "pi-native";
+}
 async function handleCompaction(pi, event, ctx, runtime) {
   const { preparation, branchEntries } = event;
   const { firstKeptEntryId, tokensBefore } = preparation;
@@ -1983,6 +1993,7 @@ async function handleCompaction(pi, event, ctx, runtime) {
   const maxRetainedTokens = resolveCompactionMaxRetainedTokens(runtime.config, contextWindow);
   const summaryMaxTokens = resolveCompactionSummaryMaxTokens(runtime.config, contextWindow);
   const reason = event.reason;
+  const trigger = consumeCompactionTrigger(runtime, reason);
   let resolution = resolveCompactionCut(entries, firstKeptEntryId, { maxRetainedTokens, reason });
   if (resolution.gap && runtime.config.compactionCatchUpMaxChunks > 0 && !runtime.consolidationInFlight && latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED) !== void 0) {
     const catchUp = await catchUpObserver({
@@ -2075,7 +2086,7 @@ async function handleCompaction(pi, event, ctx, runtime) {
       summary,
       firstKeptEntryId: resolution.cut.firstKeptEntryId,
       tokensBefore,
-      details: projection.details
+      details: { ...projection.details, trigger }
     }
   };
 }
@@ -3280,6 +3291,8 @@ var Runtime = class {
   consolidationAbortController;
   compactInFlight = false;
   compactHookInFlight = false;
+  /** Set by the proactive trigger just before `ctx.compact()`; the compaction hook reads and clears it to record `details.trigger`. */
+  omCompactRequested = false;
   resolveFailureNotified = false;
   lastObserverError;
   lastReflectorError;
