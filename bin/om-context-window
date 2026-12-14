@@ -1,0 +1,6 @@
+#!/usr/bin/env node
+// Print pi's context window for a model and the observational-memory budgets derived from it.
+// Usage: om-context-window [provider/modelId]   (default: $PI_PROVIDER/$PI_MODEL)
+import { main } from "./om-context-window.mjs";
+
+process.exitCode = await main();

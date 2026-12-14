@@ -36,6 +36,10 @@ must be byte-for-byte unchanged (covered by `tests/runtime.test.ts` and `tests/c
 branch that moved and changed `src/` also needs a merge + rebuild). Keep the output's `.ts`
 extension and the host packages external — `scripts/build.js` explains why.
 
+## Repo tools
+
+A script that serves this repo goes in `bin/` with one row in `tools.md`, never in `~/.agents`. `bin/om-context-window [provider/modelId]` prints the context window pi resolves for a model and the compaction budgets derived from it.
+
 ## Maintaining this file
 
 Keep this file for knowledge useful to almost every future agent session in this project.
