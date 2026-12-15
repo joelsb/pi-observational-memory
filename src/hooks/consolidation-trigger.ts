@@ -4,7 +4,7 @@ import { observationPoolMetrics } from "../agents/dropper/pool.js";
 import { ObserverStreamError, runObserver } from "../agents/observer/agent.js";
 import { runReflector } from "../agents/reflector/agent.js";
 import { debugLog, withDebugLogContext } from "../debug-log.js";
-import { resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens } from "../config.js";
+import { resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens, workerThinkingLevel as configWorkerThinkingLevel } from "../config.js";
 import type { ConsolidationPhase, ResolveCtx, ResolveResult, Runtime } from "../runtime.js";
 import { serializeSourceAddressedBranchEntries } from "../serialize.js";
 import {
@@ -151,12 +151,9 @@ function workerHeadersFor(ctx: ConsolidationCtx, resolved: ResolvedModel): Resol
 	};
 }
 
-/** Thinking level for the worker call: the fallback's own setting wins when the fallback is active. */
-function workerThinkingLevel(runtime: Runtime, resolved: ResolvedModel) {
-	if (resolved.fallbackUsed === true) {
-		return runtime.config.fallbackModel?.thinking ?? runtime.config.model?.thinking ?? "low";
-	}
-	return runtime.config.model?.thinking ?? "low";
+/** Thinking level for the worker call: the stage's own setting, or the fallback's when the fallback is active. */
+function workerThinkingLevel(runtime: Runtime, stage: ConsolidationPhase, resolved: ResolvedModel) {
+	return configWorkerThinkingLevel(runtime.config, stage, resolved.fallbackUsed);
 }
 
 /**
@@ -187,7 +184,8 @@ type ModelResolver = {
 };
 
 function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolver {
-	let cached: ResolveResult | undefined;
+	// One resolution per stage per pass: each stage may run on its own model.
+	const cached = new Map<ConsolidationPhase, ResolveResult>();
 	// Once the fallback proves usable, keep it for the rest of the pass so later
 	// stages do not re-pay a known-broken primary.
 	let fallbackActive: ResolvedModel | undefined;
@@ -197,19 +195,23 @@ function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolv
 			runtime.resolveFailureNotified = false;
 			return fallbackActive;
 		}
-		cached ??= await runtime.resolveModel({
-			model: ctx.model,
-			modelRegistry: ctx.modelRegistry,
-			hasUI: ctx.hasUI,
-			ui: ctx.ui,
-		});
-		if (cached.ok) {
-			runtime.resolveFailureNotified = false;
-			return workerHeadersFor(ctx, cached);
+		let result = cached.get(stage);
+		if (!result) {
+			result = await runtime.resolveModel({
+				model: ctx.model,
+				modelRegistry: ctx.modelRegistry,
+				hasUI: ctx.hasUI,
+				ui: ctx.ui,
+			}, stage);
+			cached.set(stage, result);
 		}
-		debugLog(`${stage}.model_unavailable`, { reason: cached.reason });
+		if (result.ok) {
+			runtime.resolveFailureNotified = false;
+			return workerHeadersFor(ctx, result);
+		}
+		debugLog(`${stage}.model_unavailable`, { reason: result.reason });
 		if (!runtime.resolveFailureNotified && ctx.hasUI && ctx.ui) {
-			ctx.ui.notify(`Observational memory: ${stage} skipped — ${cached.reason}`, "warning");
+			ctx.ui.notify(`Observational memory: ${stage} skipped — ${result.reason}`, "warning");
 			runtime.resolveFailureNotified = true;
 		}
 		return undefined;
@@ -228,7 +230,7 @@ function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolv
 			hasUI: ctx.hasUI,
 			ui: ctx.ui,
 		};
-		const result = await resolveFallbackModel.call(runtime, resolvedCtx);
+		const result = await resolveFallbackModel.call(runtime, resolvedCtx, stage);
 		if (!result.ok) {
 			debugLog(`${stage}.fallback_unavailable`, { reason: result.reason });
 			return undefined;
@@ -527,7 +529,7 @@ async function runObserverStage(
 			maxTurns: runtime.config.agentMaxTurns,
 			maxOutputTokens: runtime.config.agentMaxTokens,
 			signal: consolidationSignal(runtime),
-			thinkingLevel: workerThinkingLevel(runtime, worker),
+			thinkingLevel: workerThinkingLevel(runtime, "observer", worker),
 			modelRegistry: ctx.modelRegistry,
 		}), consolidationSignal(runtime));
 	} catch (error) {
@@ -617,7 +619,7 @@ async function runReflectorStage(
 			maxTurns: runtime.config.agentMaxTurns,
 			maxOutputTokens: runtime.config.agentMaxTokens,
 			signal: consolidationSignal(runtime),
-			thinkingLevel: workerThinkingLevel(runtime, worker),
+			thinkingLevel: workerThinkingLevel(runtime, "reflector", worker),
 			modelRegistry: ctx.modelRegistry,
 		});
 	}, consolidationSignal(runtime));
@@ -711,7 +713,7 @@ async function runDropperStage(
 			maxTurns: runtime.config.agentMaxTurns,
 			maxOutputTokens: runtime.config.agentMaxTokens,
 			signal: consolidationSignal(runtime),
-			thinkingLevel: workerThinkingLevel(runtime, worker),
+			thinkingLevel: workerThinkingLevel(runtime, "dropper", worker),
 			modelRegistry: ctx.modelRegistry,
 		});
 	}, consolidationSignal(runtime));

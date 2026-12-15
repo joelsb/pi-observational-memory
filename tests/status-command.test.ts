@@ -164,6 +164,30 @@ describe("V3 /om:status", () => {
 		expect(output).toContain("Observer backlog: ~4 unobserved source tokens since the compaction boundary");
 	});
 
+	it("shows the resolved model and thinking level per stage", async () => {
+		const output = await setup({
+			entries: [],
+			model: { provider: "session", id: "opus" },
+			runtime: {
+				config: {
+					observeAfterTokens: 10,
+					reflectAfterTokens: 20,
+					compactAfterTokens: 30,
+					observationsPoolMaxTokens: 40,
+					observationsPoolTargetTokens: 20,
+					passive: false,
+					observerModel: { provider: "anthropic-2", id: "sonnet", thinking: "high" },
+					reflectorModel: { provider: "anthropic-2", id: "sonnet", thinking: "medium" },
+				},
+			},
+		}).run();
+
+		expect(output).toContain("── Models ──");
+		expect(output).toContain("Observer:  anthropic-2/sonnet (thinking high)");
+		expect(output).toContain("Reflector: anthropic-2/sonnet (thinking medium)");
+		expect(output).toContain("Dropper:   session/opus (session model, thinking low)");
+	});
+
 	it("shows over-target active observation pool in the Activity section", async () => {
 		// Pad content so the rendered line is exactly 25 tokens (100 chars).
 		const obs = observation("aaaaaaaaaaaa", { content: "x".repeat(51) });

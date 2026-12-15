@@ -72,6 +72,10 @@ You can omit everything. Defaults work for ordinary sessions, and if `model` is 
 | `model.provider` | string | unset | Provider name in Pi's model registry. Required when `model` is set. |
 | `model.id` | string | unset | Model id in Pi's model registry. Required when `model` is set. |
 | `model.thinking` | enum | unset; workers fall back to `low` | Optional reasoning/thinking level for memory workers. |
+| `observerModel` | object | unset; falls back to `model`, then the session model | Optional model for the observer only. Same shape as `model`. |
+| `reflectorModel` | object | unset; falls back to `model`, then the session model | Optional model for the reflector only. Same shape as `model`. |
+| `dropperModel` | object | unset; falls back to `model`, then the session model | Optional model for the dropper only. Same shape as `model`. |
+| `<stage>Model.thinking` | enum | unset; falls back to `model.thinking`, then `low` | Thinking level for that stage. |
 | `compactionSummaryMaxTokens` | positive integer | derived | Estimated token budget for the memory summary the compaction hook renders. Unset: one eighth of the session model's context window, or `8000` when unknown. Observations get at least half (newest first); reflections take the rest. |
 | `compactionCatchUpMaxChunks` | non-negative integer | `2` | Observer chunks the compaction hook may run synchronously to cover source entries the background observer has not reached before Pi's cut. `0` disables. |
 | `workerMemoryMaxTokens` | positive integer | derived | Estimated token budget for the prior memory each observer, reflector, and dropper request carries. Unset: a quarter of the memory model's context window, or `16000` when unknown. |
@@ -201,6 +205,24 @@ Set `model` when you want the observer, reflector, and dropper to use a cheaper 
 `provider` and `id` must both be non-empty strings. `thinking` is optional. If the configured model cannot be resolved, the runtime attempts to fall back to the current session model and notifies once. Memory workers accept either an API key or OAuth-style auth headers (e.g. `Authorization: Bearer …`), so OAuth-authenticated providers work without an API key. If no usable model or credentials are available, the relevant background worker skips/fails safely rather than inventing memory.
 
 Workers stream through Pi's composed provider runtime, not `@earendil-works/pi-ai/compat` alone. Session models whose `api` id comes from `pi.registerProvider` (`cursor-sdk`, CLIProxyAPI, commandcode, and other custom APIs) work without a second built-in provider. `model` remains optional: set it only when you want cheaper/faster workers than the coding agent. Leaving it unset is the Cursor-only setup.
+
+## `observerModel`, `reflectorModel`, `dropperModel`
+
+Default: unset, meaning the stage uses `model`, then the session model.
+
+Give each memory stage its own model and thinking level:
+
+```json
+{
+  "observational-memory": {
+    "observerModel": { "provider": "anthropic", "id": "claude-sonnet-4-5", "thinking": "high" },
+    "reflectorModel": { "provider": "anthropic", "id": "claude-sonnet-4-5", "thinking": "medium" },
+    "dropperModel": { "provider": "anthropic", "id": "claude-sonnet-4-5", "thinking": "low" }
+  }
+}
+```
+
+Each key has the shape of `model` and is validated the same way. Resolution per stage: the stage key, then `model`, then the session model; a configured model missing from Pi's registry is skipped with a warning. Thinking per stage: the stage key's `thinking`, then `model.thinking`, then `low`. `fallbackModel` works the same for every stage. The derived `observerChunkMaxTokens` and `workerMemoryMaxTokens` use the context window of the model of the stage that runs. `/om:status` shows the model and thinking level each stage resolves to.
 
 ## `compactionSummaryMaxTokens`
 

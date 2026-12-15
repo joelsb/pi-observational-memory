@@ -81,6 +81,10 @@ export interface Config {
 	 */
 	agentMaxTokens: number;
 	model?: ConfiguredModel;
+	/** Per-stage memory models. Each falls back to `model`, then the session model; see {@link stageModelConfig}. */
+	observerModel?: ConfiguredModel;
+	reflectorModel?: ConfiguredModel;
+	dropperModel?: ConfiguredModel;
 	/**
 	 * Run memory workers (observer, reflector, dropper) only while the agent is
 	 * idle: launch them from `agent_settled` instead of `agent_start`/`turn_end`,
@@ -134,6 +138,37 @@ export const DEFAULTS: Config = {
 	debugLog: false,
 	piAutoCompactionEnabled: true,
 };
+
+export type MemoryStage = "observer" | "reflector" | "dropper";
+
+export const MEMORY_STAGES: readonly MemoryStage[] = ["observer", "reflector", "dropper"] as const;
+
+const STAGE_MODEL_KEY = {
+	observer: "observerModel",
+	reflector: "reflectorModel",
+	dropper: "dropperModel",
+} as const satisfies Record<MemoryStage, keyof Config>;
+
+/** The configured model for one stage: its own key, else `model`. Undefined means the session model. */
+export function stageModelConfig(config: Config, stage: MemoryStage): ConfiguredModel | undefined {
+	return config[STAGE_MODEL_KEY[stage]] ?? config.model;
+}
+
+/** The stage's own key, used to tell a stage override from the shared `model`. */
+export function stageOverride(config: Config, stage: MemoryStage): ConfiguredModel | undefined {
+	return config[STAGE_MODEL_KEY[stage]];
+}
+
+/** Thinking level for one stage: its key's thinking, then `model.thinking`, then `low`. */
+export function stageThinking(config: Config, stage: MemoryStage): ModelThinkingLevel {
+	return stageOverride(config, stage)?.thinking ?? config.model?.thinking ?? "low";
+}
+
+/** Thinking level for a worker call: the fallback's own thinking wins when the fallback is active. */
+export function workerThinkingLevel(config: Config, stage: MemoryStage, fallbackUsed: boolean | undefined): ModelThinkingLevel {
+	if (fallbackUsed === true) return config.fallbackModel?.thinking ?? stageThinking(config, stage);
+	return stageThinking(config, stage);
+}
 
 export const COMPACT_AFTER_TOKENS_MODE_VALUES: readonly CompactAfterTokensMode[] = ["calibrated", "ratio"] as const;
 
@@ -356,6 +391,10 @@ function normalizeSettingsConfig(value: Record<string, unknown>): Partial<Config
 	if (typeof value.debugLog === "boolean") normalized.debugLog = value.debugLog;
 	const model = normalizeModel(value.model);
 	if (model) normalized.model = model;
+	for (const stage of MEMORY_STAGES) {
+		const stageModel = normalizeModel(value[STAGE_MODEL_KEY[stage]]);
+		if (stageModel) normalized[STAGE_MODEL_KEY[stage]] = stageModel;
+	}
 	const fallbackModel = normalizeModel(value.fallbackModel);
 	if (fallbackModel) normalized.fallbackModel = fallbackModel;
 	return normalized;

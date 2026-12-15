@@ -1,4 +1,4 @@
-import { type Config, DEFAULTS, loadConfig } from "./config.js";
+import { type Config, type ConfiguredModel, DEFAULTS, loadConfig, type MemoryStage, stageOverride } from "./config.js";
 import { debugLog } from "./debug-log.js";
 
 export type ResolveResult =
@@ -77,7 +77,7 @@ const AVAILABILITY_RECHECK_REARM_MS = 60_000;
 
 type NotifyLevel = "warning" | "info" | "error";
 type Notify = (message: string, type?: NotifyLevel) => void;
-export type ConsolidationPhase = "observer" | "reflector" | "dropper";
+export type ConsolidationPhase = MemoryStage;
 
 /**
  * Whether pi positively reports a working credential source for this model's provider.
@@ -157,15 +157,17 @@ export class Runtime {
 	/**
 	 * Resolve the model memory workers should use.
 	 *
-	 * Order: `config.model` (falling back to the session model when it is absent
-	 * from Pi's registry), then `config.fallbackModel` when the primary resolution
-	 * fails. With no fallback configured the primary reason is returned unchanged;
-	 * with a configured-but-broken fallback both reasons are reported.
+	 * Order: the stage's own model key (`observerModel`, `reflectorModel`,
+	 * `dropperModel`) when `stage` is given, then `config.model`, then the session
+	 * model; a configured model absent from Pi's registry is skipped with a
+	 * warning. Then `config.fallbackModel` when the primary resolution fails. With
+	 * no fallback configured the primary reason is returned unchanged; with a
+	 * configured-but-broken fallback both reasons are reported.
 	 */
-	async resolveModel(ctx: ResolveCtx): Promise<ResolveResult> {
-		const primary = await this.resolvePrimaryModel(ctx);
+	async resolveModel(ctx: ResolveCtx, stage?: MemoryStage): Promise<ResolveResult> {
+		const primary = await this.resolvePrimaryModel(ctx, stage);
 		if (primary.ok) return primary;
-		const fallback = await this.resolveFallbackModel(ctx);
+		const fallback = await this.resolveFallbackModel(ctx, stage);
 		if (!fallback.ok) {
 			return this.config.fallbackModel
 				? { ok: false, reason: `${primary.reason}; ${fallback.reason}` }
@@ -184,20 +186,34 @@ export class Runtime {
 		return { ...fallback, fallbackUsed: true, primaryFailure: primary.reason };
 	}
 
-	/** `config.model` when it resolves in Pi's registry, otherwise the session model. */
-	private async resolvePrimaryModel(ctx: ResolveCtx): Promise<ResolveResult> {
-		let model = ctx.model;
-		if (this.config.model) {
-			const configured = ctx.modelRegistry.find(this.config.model.provider, this.config.model.id);
-			if (configured) {
-				model = configured;
-			} else if (ctx.hasUI && ctx.ui) {
+	/**
+	 * The effective primary model object for a stage, without auth: the first of
+	 * the stage key, `config.model` and the session model that Pi's registry knows.
+	 * Pass `notify` to warn about each configured model that is missing.
+	 */
+	private selectPrimaryModel(ctx: ResolveCtx, stage: MemoryStage | undefined, notify: boolean): unknown {
+		const candidates: { label: string; target: ConfiguredModel }[] = [];
+		const override = stage ? stageOverride(this.config, stage) : undefined;
+		if (stage && override) candidates.push({ label: `${stage} model`, target: override });
+		if (this.config.model) candidates.push({ label: "model", target: this.config.model });
+		for (const [index, { label, target }] of candidates.entries()) {
+			const found = ctx.modelRegistry.find(target.provider, target.id);
+			if (found) return found;
+			if (notify && ctx.hasUI && ctx.ui) {
+				const next = candidates[index + 1]?.target;
+				const using = next ? `${next.provider}/${next.id}` : "session model";
 				ctx.ui.notify(
-					`Observational memory: configured model ${this.config.model.provider}/${this.config.model.id} not found, using session model`,
+					`Observational memory: configured ${label} ${target.provider}/${target.id} not found, using ${using}`,
 					"warning",
 				);
 			}
 		}
+		return ctx.model;
+	}
+
+	/** The stage's configured model, then `config.model`, when it resolves in Pi's registry, otherwise the session model. */
+	private async resolvePrimaryModel(ctx: ResolveCtx, stage?: MemoryStage): Promise<ResolveResult> {
+		const model = this.selectPrimaryModel(ctx, stage, true);
 		if (!model) return { ok: false, reason: "no model available (session has no model and no observational-memory model configured)" };
 		return this.resolveCandidate(ctx, model);
 	}
@@ -208,18 +224,13 @@ export class Runtime {
 	 * Returns `ok: false` when unset, identical to the configured primary, absent
 	 * from the registry, or carrying no usable credentials.
 	 */
-	async resolveFallbackModel(ctx: ResolveCtx): Promise<ResolveResult> {
+	async resolveFallbackModel(ctx: ResolveCtx, stage?: MemoryStage): Promise<ResolveResult> {
 		const target = this.config.fallbackModel;
 		if (!target) return { ok: false, reason: "no fallback model configured" };
 		// Misconfiguration guard: a fallback identical to the effective primary would
 		// re-run the exact failure instead of adding a second chance. The effective
-		// primary is the configured model when it resolves, else the session model,
-		// matching `resolvePrimaryModel`.
-		const configured = this.config.model;
-		const configuredResolved = configured
-			? (ctx.modelRegistry.find(configured.provider, configured.id) as { provider?: string; id?: string } | undefined)
-			: undefined;
-		const effectivePrimary = (configuredResolved ?? (ctx.model as { provider?: string; id?: string } | undefined));
+		// primary is chosen exactly as `resolvePrimaryModel` chooses it.
+		const effectivePrimary = this.selectPrimaryModel(ctx, stage, false) as { provider?: string; id?: string } | undefined;
 		if (effectivePrimary && effectivePrimary.provider === target.provider && effectivePrimary.id === target.id) {
 			return { ok: false, reason: `fallback model ${target.provider}/${target.id} is identical to the effective primary model` };
 		}

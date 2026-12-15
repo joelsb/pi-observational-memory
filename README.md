@@ -300,6 +300,7 @@ on the `Next compaction` line regardless of mode.
 | `agentMaxTurns`             | `16`          | Shared turn cap for background memory-agent loops.                                                |
 | `agentMaxTokens`            | `32000`       | Maximum output tokens requested for memory-agent loops (observer/reflector/dropper), clamped to the model's own `maxTokens` when available. Lower it for local servers with a modest context window, e.g. `8192`. |
 | `model`                     | session model | Optional memory-worker model override: `{ provider, id, thinking }`.                              |
+| `observerModel`, `reflectorModel`, `dropperModel` | `model` | Optional per-stage model `{ provider, id, thinking }`; each falls back to `model`, then the session model. Thinking falls back to `model.thinking`, then `low`. |
 | `compactionSummaryMaxTokens` | derived      | Token budget for the rendered memory summary (observations get at least half, newest first; reflections the rest). Unset: one eighth of the session model's context window, or `8000`. |
 | `compactionCatchUpMaxChunks` | `2`          | Observer chunks the compaction hook runs synchronously to cover unobserved source before Pi's cut, so it can own the compaction instead of delegating. `0` disables. |
 | `workerMemoryMaxTokens`     | derived       | Token budget for the prior memory each memory-worker request carries (newest first; the dropper sees the oldest observations). Unset: a quarter of the memory model's context window, or `16000`. |

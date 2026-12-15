@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { runObserver } from "../agents/observer/agent.js";
-import { resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens } from "../config.js";
+import { resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens, workerThinkingLevel } from "../config.js";
 import { debugLog } from "../debug-log.js";
 import type { Runtime } from "../runtime.js";
 import { serializeSourceAddressedBranchEntries } from "../serialize.js";
@@ -55,7 +55,7 @@ export async function catchUpObserver(args: CatchUpArgs): Promise<CatchUpResult>
 		modelRegistry: ctx.modelRegistry,
 		hasUI: ctx.hasUI,
 		ui: ctx.ui,
-	});
+	}, "observer");
 	if (!resolved.ok) {
 		debugLog("compaction.catch_up.model_unavailable", { reason: resolved.reason });
 		return { ...result, stoppedBecause: "model_unavailable" };
@@ -103,7 +103,7 @@ export async function catchUpObserver(args: CatchUpArgs): Promise<CatchUpResult>
 				signal,
 				maxTurns: runtime.config.agentMaxTurns,
 				maxOutputTokens: runtime.config.agentMaxTokens,
-				thinkingLevel: runtime.config.model?.thinking ?? "low",
+				thinkingLevel: workerThinkingLevel(runtime.config, "observer", resolved.fallbackUsed),
 				modelRegistry: ctx.modelRegistry as any,
 			});
 		} catch (error) {

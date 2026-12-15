@@ -226,6 +226,52 @@ describe("Runtime V3 behavior", () => {
 		});
 	});
 
+	describe("per-stage models", () => {
+		const OPUS = { provider: "anthropic", id: "opus" };
+		const SONNET = { provider: "anthropic-2", id: "sonnet" };
+		function stageRegistry() {
+			return {
+				find: vi.fn((provider: string, id: string) =>
+					[OPUS, SONNET].find((m) => m.provider === provider && m.id === id),
+				),
+				getApiKeyAndHeaders: vi.fn(async () => ({ ok: true, apiKey: "k" })),
+			};
+		}
+
+		it("uses the stage key, then model, then the session model", async () => {
+			const runtime = new Runtime();
+			const session = { provider: "session", id: "s" };
+			runtime.config = { ...runtime.config, model: { ...OPUS }, observerModel: { ...SONNET, thinking: "high" } };
+			const registry = stageRegistry();
+
+			const observer = await runtime.resolveModel({ model: session, modelRegistry: registry, hasUI: false }, "observer");
+			const reflector = await runtime.resolveModel({ model: session, modelRegistry: registry, hasUI: false }, "reflector");
+			runtime.config = { ...runtime.config, model: undefined };
+			const dropper = await runtime.resolveModel({ model: session, modelRegistry: registry, hasUI: false }, "dropper");
+
+			expect(observer).toMatchObject({ ok: true, model: SONNET });
+			expect(reflector).toMatchObject({ ok: true, model: OPUS });
+			expect(dropper).toMatchObject({ ok: true, model: session });
+		});
+
+		it("notifies and falls through to model when the stage model is missing", async () => {
+			const runtime = new Runtime();
+			const notify = vi.fn();
+			runtime.config = { ...runtime.config, model: { ...OPUS }, dropperModel: { provider: "anthropic-2", id: "missing" } };
+
+			const result = await runtime.resolveModel(
+				{ model: { provider: "session" }, modelRegistry: stageRegistry(), hasUI: true, ui: { notify } },
+				"dropper",
+			);
+
+			expect(result).toMatchObject({ ok: true, model: OPUS });
+			expect(notify).toHaveBeenCalledWith(
+				"Observational memory: configured dropper model anthropic-2/missing not found, using anthropic/opus",
+				"warning",
+			);
+		});
+	});
+
 	describe("fallback model", () => {
 		const FALLBACK = { provider: "opencode-go", id: "deepseek-v4.1-flash" };
 

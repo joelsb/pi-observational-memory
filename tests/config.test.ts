@@ -9,7 +9,7 @@ vi.mock("@earendil-works/pi-coding-agent", () => ({
 	getAgentDir: () => mock.agentDir,
 }));
 
-import { DEFAULTS, loadConfig, readEnvConfig, resolveCompactAfterTokens } from "../src/config.js";
+import { DEFAULTS, loadConfig, readEnvConfig, resolveCompactAfterTokens, stageModelConfig, stageThinking } from "../src/config.js";
 
 function writeJson(path: string, value: unknown) {
 	mkdirSync(join(path, ".."), { recursive: true });
@@ -132,6 +132,47 @@ describe("V3 config", () => {
 			"observational-memory": { fallbackModel: { provider: "", id: "deepseek-v4.1-flash" } },
 		});
 		expect(loadConfig(cwd, {})).toEqual(DEFAULTS);
+	});
+
+	it("parses per-stage models and ignores invalid ones", () => {
+		writeJson(join(agentDir, "settings.json"), {
+			"observational-memory": {
+				observerModel: { provider: "anthropic-2", id: "claude-sonnet-5-5", thinking: "high" },
+				reflectorModel: { provider: "anthropic-2", id: "claude-sonnet-5-5" },
+			},
+		});
+		writeJson(join(cwd, ".pi", "settings.json"), {
+			"observational-memory": {
+				dropperModel: { provider: "anthropic-2", id: "claude-sonnet-5-5", thinking: "bogus" },
+				reflectorModel: { provider: "", id: "x" },
+			},
+		});
+
+		const config = loadConfig(cwd, {});
+		expect(config.observerModel).toEqual({ provider: "anthropic-2", id: "claude-sonnet-5-5", thinking: "high" });
+		expect(config.reflectorModel).toEqual({ provider: "anthropic-2", id: "claude-sonnet-5-5" });
+		expect(config.dropperModel).toEqual({ provider: "anthropic-2", id: "claude-sonnet-5-5" });
+	});
+
+	it("resolves the configured model and thinking per stage", () => {
+		const base = { ...DEFAULTS };
+		expect(stageModelConfig(base, "observer")).toBeUndefined();
+		expect(stageThinking(base, "observer")).toBe("low");
+
+		const withModel = { ...DEFAULTS, model: { provider: "anthropic", id: "opus", thinking: "minimal" as const } };
+		expect(stageModelConfig(withModel, "reflector")).toEqual({ provider: "anthropic", id: "opus", thinking: "minimal" });
+		expect(stageThinking(withModel, "reflector")).toBe("minimal");
+
+		const split = {
+			...withModel,
+			observerModel: { provider: "anthropic-2", id: "sonnet", thinking: "high" as const },
+			dropperModel: { provider: "anthropic-2", id: "sonnet" },
+		};
+		expect(stageModelConfig(split, "observer")).toEqual({ provider: "anthropic-2", id: "sonnet", thinking: "high" });
+		expect(stageThinking(split, "observer")).toBe("high");
+		expect(stageModelConfig(split, "dropper")).toEqual({ provider: "anthropic-2", id: "sonnet" });
+		expect(stageThinking(split, "dropper")).toBe("minimal");
+		expect(stageModelConfig(split, "reflector")).toEqual({ provider: "anthropic", id: "opus", thinking: "minimal" });
 	});
 
 	it("ignores invalid V3 values", () => {

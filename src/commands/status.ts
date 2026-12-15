@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { observationPoolMetrics } from "../agents/dropper/pool.js";
-import { resolveCompactAfterTokens } from "../config.js";
+import { type Config, MEMORY_STAGES, type MemoryStage, resolveCompactAfterTokens, stageModelConfig, stageThinking } from "../config.js";
 import { compactionProgress as compactionProgressFor, progressLabel } from "../hooks/compaction-trigger.js";
 import type { Runtime } from "../runtime.js";
 import {
@@ -34,6 +34,22 @@ function removedSuffix(count: number): string | undefined {
 function appendSuffixes(line: string, suffixes: (string | undefined)[]): string {
 	const rendered = suffixes.filter((suffix): suffix is string => suffix !== undefined);
 	return rendered.length > 0 ? `${line} ${rendered.join(" ")}` : line;
+}
+
+const STAGE_LABELS: Record<MemoryStage, string> = { observer: "Observer: ", reflector: "Reflector:", dropper: "Dropper:  " };
+
+/** One status line per stage: the configured model it resolves to (stage key, then `model`, then the session model) and its thinking level. */
+export function stageModelLines(config: Config, sessionModel: unknown, modelRegistry: unknown): string[] {
+	const find = (modelRegistry as { find?: (provider: string, id: string) => unknown } | undefined)?.find;
+	const session = sessionModel as { provider?: string; id?: string } | undefined;
+	const sessionName = session?.provider && session?.id ? `${session.provider}/${session.id}` : "none";
+	return MEMORY_STAGES.map((stage) => {
+		const thinking = stageThinking(config, stage);
+		const target = stageModelConfig(config, stage);
+		if (!target) return `${STAGE_LABELS[stage]} ${sessionName} (session model, thinking ${thinking})`;
+		const missing = typeof find === "function" && !find.call(modelRegistry, target.provider, target.id);
+		return `${STAGE_LABELS[stage]} ${target.provider}/${target.id} (${missing ? "not found in registry, " : ""}thinking ${thinking})`;
+	});
 }
 
 export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void {
@@ -90,6 +106,9 @@ export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void 
 				`Visible observation pool: ~${visibleObservationTokens.toLocaleString()} / ${runtime.config.observationsPoolMaxTokens.toLocaleString()} tokens (${pct(visibleObservationTokens, runtime.config.observationsPoolMaxTokens)}%)`,
 				`Active observation pool: ~${activeObservationPool.observationTokens.toLocaleString()} / ${runtime.config.observationsPoolTargetTokens.toLocaleString()} target tokens (${pct(activeObservationPool.observationTokens, runtime.config.observationsPoolTargetTokens)}%)`,
 				`Reflection pool:         ~${visibleReflectionTokens.toLocaleString()} tokens`,
+				"",
+				"── Models ──",
+				...stageModelLines(runtime.config, ctx.model, ctx.modelRegistry),
 			];
 
 			if (runtime.consolidationInFlight || runtime.compactInFlight || runtime.compactHookInFlight) {

@@ -646,6 +646,38 @@ describe("V3 consolidation trigger", () => {
 		expect(pi.appendEntry.mock.calls[1]).toEqual([OM_OBSERVATIONS_DROPPED, { observationIds: ["aaaaaaaaaaaa"], coversUpToId: "raw-1" }]);
 	});
 
+	it("resolves each stage's own model and thinking level", async () => {
+		const newObs = observation("dddddddddddd", { sourceEntryIds: ["raw-2"], tokenCount: 4 });
+		const newRef = reflection("ffffffffffff", ["aaaaaaaaaaaa"]);
+		mockAgents.runObserver.mockResolvedValueOnce([newObs]);
+		mockAgents.runReflector.mockResolvedValueOnce([newRef]);
+		mockAgents.runDropper.mockResolvedValueOnce(["aaaaaaaaaaaa"]);
+		const entries = [
+			textCustomMessage("raw-1", "aaaaaaaa"),
+			observationsRecordedEntry("om-obs", { observations: [obsA], coversUpToId: "raw-1" }),
+			textCustomMessage("raw-2", "bbbbbbbb"),
+		];
+		const { fire, runLaunchedWork, runtime } = setup({ entries, observationsPoolTargetTokens: 5 });
+		Object.assign(runtime.config, {
+			observerModel: { provider: "anthropic-2", id: "obs", thinking: "high" },
+			reflectorModel: { provider: "anthropic-2", id: "refl", thinking: "medium" },
+			dropperModel: { provider: "anthropic-2", id: "drop" },
+		});
+		runtime.resolveModel.mockImplementation(async (_ctx: unknown, stage?: string) => ({
+			ok: true,
+			model: { provider: "anthropic-2", id: stage, reasoning: true },
+			apiKey: "key",
+		}) as any);
+
+		fire();
+		await runLaunchedWork();
+
+		expect(runtime.resolveModel.mock.calls.map((call: unknown[]) => call[1])).toEqual(["observer", "reflector", "dropper"]);
+		expect(mockAgents.runObserver).toHaveBeenCalledWith(expect.objectContaining({ model: expect.objectContaining({ id: "observer" }), thinkingLevel: "high" }));
+		expect(mockAgents.runReflector).toHaveBeenCalledWith(expect.objectContaining({ model: expect.objectContaining({ id: "reflector" }), thinkingLevel: "medium" }));
+		expect(mockAgents.runDropper).toHaveBeenCalledWith(expect.objectContaining({ model: expect.objectContaining({ id: "dropper" }), thinkingLevel: "minimal" }));
+	});
+
 	it("does not launch dropper-only work when active pool is over target", () => {
 		const entries = [
 			textCustomMessage("raw-1", "aaaaaaaa"),

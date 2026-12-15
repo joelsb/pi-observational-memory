@@ -97,6 +97,25 @@ var DEFAULTS = {
   debugLog: false,
   piAutoCompactionEnabled: true
 };
+var MEMORY_STAGES = ["observer", "reflector", "dropper"];
+var STAGE_MODEL_KEY = {
+  observer: "observerModel",
+  reflector: "reflectorModel",
+  dropper: "dropperModel"
+};
+function stageModelConfig(config, stage) {
+  return config[STAGE_MODEL_KEY[stage]] ?? config.model;
+}
+function stageOverride(config, stage) {
+  return config[STAGE_MODEL_KEY[stage]];
+}
+function stageThinking(config, stage) {
+  return stageOverride(config, stage)?.thinking ?? config.model?.thinking ?? "low";
+}
+function workerThinkingLevel(config, stage, fallbackUsed) {
+  if (fallbackUsed === true) return config.fallbackModel?.thinking ?? stageThinking(config, stage);
+  return stageThinking(config, stage);
+}
 var COMPACT_AFTER_TOKENS_MODE_VALUES = ["calibrated", "ratio"];
 function resolveCompactAfterTokens(config, contextWindow) {
   if (config.compactAfterTokensMode === "ratio" && typeof contextWindow === "number" && contextWindow > 0) {
@@ -220,6 +239,10 @@ function normalizeSettingsConfig(value) {
   if (typeof value.debugLog === "boolean") normalized.debugLog = value.debugLog;
   const model = normalizeModel(value.model);
   if (model) normalized.model = model;
+  for (const stage of MEMORY_STAGES) {
+    const stageModel = normalizeModel(value[STAGE_MODEL_KEY[stage]]);
+    if (stageModel) normalized[STAGE_MODEL_KEY[stage]] = stageModel;
+  }
   const fallbackModel = normalizeModel(value.fallbackModel);
   if (fallbackModel) normalized.fallbackModel = fallbackModel;
   return normalized;
@@ -1072,6 +1095,19 @@ function appendSuffixes(line, suffixes) {
   const rendered = suffixes.filter((suffix) => suffix !== void 0);
   return rendered.length > 0 ? `${line} ${rendered.join(" ")}` : line;
 }
+var STAGE_LABELS = { observer: "Observer: ", reflector: "Reflector:", dropper: "Dropper:  " };
+function stageModelLines(config, sessionModel, modelRegistry) {
+  const find = modelRegistry?.find;
+  const session = sessionModel;
+  const sessionName = session?.provider && session?.id ? `${session.provider}/${session.id}` : "none";
+  return MEMORY_STAGES.map((stage) => {
+    const thinking = stageThinking(config, stage);
+    const target = stageModelConfig(config, stage);
+    if (!target) return `${STAGE_LABELS[stage]} ${sessionName} (session model, thinking ${thinking})`;
+    const missing = typeof find === "function" && !find.call(modelRegistry, target.provider, target.id);
+    return `${STAGE_LABELS[stage]} ${target.provider}/${target.id} (${missing ? "not found in registry, " : ""}thinking ${thinking})`;
+  });
+}
 function registerStatusCommand(pi, runtime) {
   pi.registerCommand("om:status", {
     description: "Show observational memory status",
@@ -1120,7 +1156,10 @@ function registerStatusCommand(pi, runtime) {
         `Observer backlog: ~${unobservedSinceCompaction.toLocaleString()} unobserved source tokens since the compaction boundary`,
         `Visible observation pool: ~${visibleObservationTokens.toLocaleString()} / ${runtime.config.observationsPoolMaxTokens.toLocaleString()} tokens (${pct(visibleObservationTokens, runtime.config.observationsPoolMaxTokens)}%)`,
         `Active observation pool: ~${activeObservationPool.observationTokens.toLocaleString()} / ${runtime.config.observationsPoolTargetTokens.toLocaleString()} target tokens (${pct(activeObservationPool.observationTokens, runtime.config.observationsPoolTargetTokens)}%)`,
-        `Reflection pool:         ~${visibleReflectionTokens.toLocaleString()} tokens`
+        `Reflection pool:         ~${visibleReflectionTokens.toLocaleString()} tokens`,
+        "",
+        "\u2500\u2500 Models \u2500\u2500",
+        ...stageModelLines(runtime.config, ctx.model, ctx.modelRegistry)
       ];
       if (runtime.consolidationInFlight || runtime.compactInFlight || runtime.compactHookInFlight) {
         lines.push("", "\u2500\u2500 In flight \u2500\u2500");
@@ -1844,7 +1883,7 @@ async function catchUpObserver(args) {
     modelRegistry: ctx.modelRegistry,
     hasUI: ctx.hasUI,
     ui: ctx.ui
-  });
+  }, "observer");
   if (!resolved.ok) {
     debugLog("compaction.catch_up.model_unavailable", { reason: resolved.reason });
     return { ...result, stoppedBecause: "model_unavailable" };
@@ -1882,7 +1921,7 @@ async function catchUpObserver(args) {
         signal,
         maxTurns: runtime.config.agentMaxTurns,
         maxOutputTokens: runtime.config.agentMaxTokens,
-        thinkingLevel: runtime.config.model?.thinking ?? "low",
+        thinkingLevel: workerThinkingLevel(runtime.config, "observer", resolved.fallbackUsed),
         modelRegistry: ctx.modelRegistry
       });
     } catch (error) {
@@ -2799,11 +2838,8 @@ function workerHeadersFor(ctx, resolved) {
     }
   };
 }
-function workerThinkingLevel(runtime, resolved) {
-  if (resolved.fallbackUsed === true) {
-    return runtime.config.fallbackModel?.thinking ?? runtime.config.model?.thinking ?? "low";
-  }
-  return runtime.config.model?.thinking ?? "low";
+function workerThinkingLevel2(runtime, stage, resolved) {
+  return workerThinkingLevel(runtime.config, stage, resolved.fallbackUsed);
 }
 function observerChunkContextWindow(runtime, ctx, resolved) {
   const primary = resolved.model?.contextWindow;
@@ -2818,26 +2854,30 @@ function observerChunkContextWindow(runtime, ctx, resolved) {
   return Math.min(usablePrimary, usableFallback);
 }
 function makeModelResolver(runtime, ctx) {
-  let cached;
+  const cached = /* @__PURE__ */ new Map();
   let fallbackActive;
   const resolve = async (stage) => {
     if (fallbackActive) {
       runtime.resolveFailureNotified = false;
       return fallbackActive;
     }
-    cached ??= await runtime.resolveModel({
-      model: ctx.model,
-      modelRegistry: ctx.modelRegistry,
-      hasUI: ctx.hasUI,
-      ui: ctx.ui
-    });
-    if (cached.ok) {
-      runtime.resolveFailureNotified = false;
-      return workerHeadersFor(ctx, cached);
+    let result = cached.get(stage);
+    if (!result) {
+      result = await runtime.resolveModel({
+        model: ctx.model,
+        modelRegistry: ctx.modelRegistry,
+        hasUI: ctx.hasUI,
+        ui: ctx.ui
+      }, stage);
+      cached.set(stage, result);
     }
-    debugLog(`${stage}.model_unavailable`, { reason: cached.reason });
+    if (result.ok) {
+      runtime.resolveFailureNotified = false;
+      return workerHeadersFor(ctx, result);
+    }
+    debugLog(`${stage}.model_unavailable`, { reason: result.reason });
     if (!runtime.resolveFailureNotified && ctx.hasUI && ctx.ui) {
-      ctx.ui.notify(`Observational memory: ${stage} skipped \u2014 ${cached.reason}`, "warning");
+      ctx.ui.notify(`Observational memory: ${stage} skipped \u2014 ${result.reason}`, "warning");
       runtime.resolveFailureNotified = true;
     }
     return void 0;
@@ -2855,7 +2895,7 @@ function makeModelResolver(runtime, ctx) {
       hasUI: ctx.hasUI,
       ui: ctx.ui
     };
-    const result = await resolveFallbackModel.call(runtime, resolvedCtx);
+    const result = await resolveFallbackModel.call(runtime, resolvedCtx, stage);
     if (!result.ok) {
       debugLog(`${stage}.fallback_unavailable`, { reason: result.reason });
       return void 0;
@@ -3077,7 +3117,7 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
       maxTurns: runtime.config.agentMaxTurns,
       maxOutputTokens: runtime.config.agentMaxTokens,
       signal: consolidationSignal(runtime),
-      thinkingLevel: workerThinkingLevel(runtime, worker),
+      thinkingLevel: workerThinkingLevel2(runtime, "observer", worker),
       modelRegistry: ctx.modelRegistry
     }), consolidationSignal(runtime));
   } catch (error) {
@@ -3153,7 +3193,7 @@ async function runReflectorStage(pi, runtime, ctx, resolver) {
       maxTurns: runtime.config.agentMaxTurns,
       maxOutputTokens: runtime.config.agentMaxTokens,
       signal: consolidationSignal(runtime),
-      thinkingLevel: workerThinkingLevel(runtime, worker),
+      thinkingLevel: workerThinkingLevel2(runtime, "reflector", worker),
       modelRegistry: ctx.modelRegistry
     });
   }, consolidationSignal(runtime));
@@ -3233,7 +3273,7 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
       maxTurns: runtime.config.agentMaxTurns,
       maxOutputTokens: runtime.config.agentMaxTokens,
       signal: consolidationSignal(runtime),
-      thinkingLevel: workerThinkingLevel(runtime, worker),
+      thinkingLevel: workerThinkingLevel2(runtime, "dropper", worker),
       modelRegistry: ctx.modelRegistry
     });
   }, consolidationSignal(runtime));
@@ -3309,15 +3349,17 @@ var Runtime = class {
   /**
    * Resolve the model memory workers should use.
    *
-   * Order: `config.model` (falling back to the session model when it is absent
-   * from Pi's registry), then `config.fallbackModel` when the primary resolution
-   * fails. With no fallback configured the primary reason is returned unchanged;
-   * with a configured-but-broken fallback both reasons are reported.
+   * Order: the stage's own model key (`observerModel`, `reflectorModel`,
+   * `dropperModel`) when `stage` is given, then `config.model`, then the session
+   * model; a configured model absent from Pi's registry is skipped with a
+   * warning. Then `config.fallbackModel` when the primary resolution fails. With
+   * no fallback configured the primary reason is returned unchanged; with a
+   * configured-but-broken fallback both reasons are reported.
    */
-  async resolveModel(ctx) {
-    const primary = await this.resolvePrimaryModel(ctx);
+  async resolveModel(ctx, stage) {
+    const primary = await this.resolvePrimaryModel(ctx, stage);
     if (primary.ok) return primary;
-    const fallback = await this.resolveFallbackModel(ctx);
+    const fallback = await this.resolveFallbackModel(ctx, stage);
     if (!fallback.ok) {
       return this.config.fallbackModel ? { ok: false, reason: `${primary.reason}; ${fallback.reason}` } : primary;
     }
@@ -3333,20 +3375,33 @@ var Runtime = class {
     debugLog("resolve.fallback_used", { provider, id, primaryFailure: primary.reason });
     return { ...fallback, fallbackUsed: true, primaryFailure: primary.reason };
   }
-  /** `config.model` when it resolves in Pi's registry, otherwise the session model. */
-  async resolvePrimaryModel(ctx) {
-    let model = ctx.model;
-    if (this.config.model) {
-      const configured = ctx.modelRegistry.find(this.config.model.provider, this.config.model.id);
-      if (configured) {
-        model = configured;
-      } else if (ctx.hasUI && ctx.ui) {
+  /**
+   * The effective primary model object for a stage, without auth: the first of
+   * the stage key, `config.model` and the session model that Pi's registry knows.
+   * Pass `notify` to warn about each configured model that is missing.
+   */
+  selectPrimaryModel(ctx, stage, notify) {
+    const candidates = [];
+    const override = stage ? stageOverride(this.config, stage) : void 0;
+    if (stage && override) candidates.push({ label: `${stage} model`, target: override });
+    if (this.config.model) candidates.push({ label: "model", target: this.config.model });
+    for (const [index, { label, target }] of candidates.entries()) {
+      const found = ctx.modelRegistry.find(target.provider, target.id);
+      if (found) return found;
+      if (notify && ctx.hasUI && ctx.ui) {
+        const next = candidates[index + 1]?.target;
+        const using = next ? `${next.provider}/${next.id}` : "session model";
         ctx.ui.notify(
-          `Observational memory: configured model ${this.config.model.provider}/${this.config.model.id} not found, using session model`,
+          `Observational memory: configured ${label} ${target.provider}/${target.id} not found, using ${using}`,
           "warning"
         );
       }
     }
+    return ctx.model;
+  }
+  /** The stage's configured model, then `config.model`, when it resolves in Pi's registry, otherwise the session model. */
+  async resolvePrimaryModel(ctx, stage) {
+    const model = this.selectPrimaryModel(ctx, stage, true);
     if (!model) return { ok: false, reason: "no model available (session has no model and no observational-memory model configured)" };
     return this.resolveCandidate(ctx, model);
   }
@@ -3356,12 +3411,10 @@ var Runtime = class {
    * Returns `ok: false` when unset, identical to the configured primary, absent
    * from the registry, or carrying no usable credentials.
    */
-  async resolveFallbackModel(ctx) {
+  async resolveFallbackModel(ctx, stage) {
     const target = this.config.fallbackModel;
     if (!target) return { ok: false, reason: "no fallback model configured" };
-    const configured = this.config.model;
-    const configuredResolved = configured ? ctx.modelRegistry.find(configured.provider, configured.id) : void 0;
-    const effectivePrimary = configuredResolved ?? ctx.model;
+    const effectivePrimary = this.selectPrimaryModel(ctx, stage, false);
     if (effectivePrimary && effectivePrimary.provider === target.provider && effectivePrimary.id === target.id) {
       return { ok: false, reason: `fallback model ${target.provider}/${target.id} is identical to the effective primary model` };
     }

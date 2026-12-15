@@ -143,6 +143,17 @@ describe("compaction hook synchronous catch-up", () => {
 		expect(ctx.ui.notify).not.toHaveBeenCalledWith(expect.stringContaining("keeping them in context"), "info");
 	});
 
+	it("runs the catch-up observer on the observer stage model and thinking", async () => {
+		mockAgents.runObserver.mockResolvedValueOnce(undefined);
+		const { run, runtime } = setup({ entries: laggingBranch() });
+		(runtime.config as any).observerModel = { provider: "anthropic-2", id: "sonnet", thinking: "high" };
+
+		await run("u2");
+
+		expect((runtime.resolveModel.mock.calls[0] as unknown[])[1]).toBe("observer");
+		expect(mockAgents.runObserver).toHaveBeenCalledWith(expect.objectContaining({ thinkingLevel: "high" }));
+	});
+
 	it("falls back to retaining the tail when the observer records nothing", async () => {
 		mockAgents.runObserver.mockResolvedValueOnce([]);
 		const { run, pi } = setup({ entries: laggingBranch() });
