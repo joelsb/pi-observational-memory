@@ -1362,6 +1362,47 @@ function logAgentStreamError(stage, event) {
   });
 }
 
+// src/agents/worker-usage.ts
+var TOKEN_FIELDS = ["input", "output", "cacheRead", "cacheWrite", "totalTokens"];
+function finite(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : void 0;
+}
+function createUsageAccumulator() {
+  const sum = {};
+  let reported = false;
+  const add = (usage) => {
+    if (!usage || typeof usage !== "object") return;
+    const record = usage;
+    for (const field of TOKEN_FIELDS) {
+      const value = finite(record[field]);
+      if (value === void 0) continue;
+      sum[field] = (sum[field] ?? 0) + value;
+      reported = true;
+    }
+    const cost = record.cost && typeof record.cost === "object" ? finite(record.cost.total) : void 0;
+    if (cost !== void 0) {
+      sum.cost = (sum.cost ?? 0) + cost;
+      reported = true;
+    }
+  };
+  return { add, total: () => reported ? { ...sum } : void 0 };
+}
+function reportEventUsage(event, sink) {
+  if (!sink) return;
+  const { type, message } = event;
+  if (type === "message_end" && message?.role === "assistant" && message.usage) sink(message.usage);
+}
+function workerRunRecord(stage, model, thinking, usage) {
+  const { provider, id } = model ?? {};
+  return {
+    stage,
+    ...typeof provider === "string" ? { provider } : {},
+    ...typeof id === "string" ? { model: id } : {},
+    thinking,
+    ...usage ? { usage } : {}
+  };
+}
+
 // src/agents/worker-stream.ts
 import { streamSimple as compatStreamSimple } from "@earendil-works/pi-ai/compat";
 function resolveWorkerStreamSimple(model, modelRegistry, override) {
@@ -1860,6 +1901,7 @@ ${conversation}`;
   let streamError;
   for await (const event of stream) {
     logAgentStreamError("observer", event);
+    reportEventUsage(event, args.onUsage);
     const message = event.message;
     if (message?.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) {
       streamError = { stopReason: message.stopReason, errorMessage: message.errorMessage };
@@ -1908,6 +1950,8 @@ async function catchUpObserver(args) {
     }
     debugLog("compaction.catch_up.chunk", { chunkIndex, sourceEntryCount: sourceEntryIds.length, estimatedTokens, coversUpToId });
     let observations;
+    const usage = createUsageAccumulator();
+    const thinkingLevel = workerThinkingLevel(runtime.config, "observer", resolved.fallbackUsed);
     try {
       observations = await runObserver({
         model: resolved.model,
@@ -1921,7 +1965,8 @@ async function catchUpObserver(args) {
         signal,
         maxTurns: runtime.config.agentMaxTurns,
         maxOutputTokens: runtime.config.agentMaxTokens,
-        thinkingLevel: workerThinkingLevel(runtime.config, "observer", resolved.fallbackUsed),
+        thinkingLevel,
+        onUsage: usage.add,
         modelRegistry: ctx.modelRegistry
       });
     } catch (error) {
@@ -1936,7 +1981,7 @@ async function catchUpObserver(args) {
       debugLog("compaction.catch_up.empty", { chunkIndex, coversUpToId });
       return { ...result, stoppedBecause: "empty" };
     }
-    pi.appendEntry(OM_OBSERVATIONS_RECORDED, data);
+    pi.appendEntry(OM_OBSERVATIONS_RECORDED, { ...data, worker: workerRunRecord("observer", resolved.model, thinkingLevel, usage.total()) });
     result.chunksRecorded++;
     debugLog("compaction.catch_up.recorded", { chunkIndex, count: observations.length, coversUpToId });
     const coveredIndex = entries.findIndex((entry) => entry.id === coversUpToId);
@@ -2485,6 +2530,7 @@ This maximum is a hard upper bound, not a target. Drop fewer or none if fewer ob
   let streamError;
   for await (const event of stream) {
     logAgentStreamError("dropper", event);
+    reportEventUsage(event, args.onUsage);
     const message = event.message;
     if (message?.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) {
       streamError = { stopReason: message.stopReason, errorMessage: message.errorMessage };
@@ -2759,6 +2805,7 @@ Crystallize any missing durable facts or patterns into new reflections. If nothi
   let streamError;
   for await (const event of stream) {
     logAgentStreamError("reflector", event);
+    reportEventUsage(event, args.onUsage);
     const message = event.message;
     if (message?.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) {
       streamError = { stopReason: message.stopReason, errorMessage: message.errorMessage };
@@ -2853,6 +2900,9 @@ function observerChunkContextWindow(runtime, ctx, resolved) {
   if (usableFallback === void 0) return usablePrimary;
   return Math.min(usablePrimary, usableFallback);
 }
+function workerRecord(runtime, stage, run) {
+  return workerRunRecord(stage, run.worker.model, workerThinkingLevel2(runtime, stage, run.worker), run.usage);
+}
 function makeModelResolver(runtime, ctx) {
   const cached = /* @__PURE__ */ new Map();
   let fallbackActive;
@@ -2911,8 +2961,13 @@ function makeModelResolver(runtime, ctx) {
   return { resolve, resolveFallback };
 }
 async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal) {
+  const attempt = async (worker) => {
+    const usage = createUsageAccumulator();
+    const value = await work(worker, usage.add);
+    return { value, worker, usage: usage.total() };
+  };
   try {
-    return await work(resolved);
+    return await attempt(resolved);
   } catch (primaryError) {
     if (signal?.aborted) throw primaryError;
     if (resolved.fallbackUsed === true) throw primaryError;
@@ -2930,7 +2985,7 @@ async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal
         "warning"
       );
     }
-    return await work(fallback);
+    return await attempt(fallback);
   }
 }
 function registerConsolidationTrigger(pi, runtime, hooks = {}) {
@@ -3103,9 +3158,9 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
     omittedReflections: memory.omittedReflections,
     omittedObservations: memory.omittedObservations
   });
-  let observations;
+  let observerRun;
   try {
-    observations = await runStageWithFallback(ctx, "observer", resolved, resolver, (worker) => runObserver({
+    observerRun = await runStageWithFallback(ctx, "observer", resolved, resolver, (worker, onUsage) => runObserver({
       model: worker.model,
       apiKey: worker.apiKey,
       headers: worker.headers,
@@ -3118,7 +3173,8 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
       maxOutputTokens: runtime.config.agentMaxTokens,
       signal: consolidationSignal(runtime),
       thinkingLevel: workerThinkingLevel2(runtime, "observer", worker),
-      modelRegistry: ctx.modelRegistry
+      modelRegistry: ctx.modelRegistry,
+      onUsage
     }), consolidationSignal(runtime));
   } catch (error) {
     if (wasAborted(runtime)) {
@@ -3135,6 +3191,7 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
     debugLog("observer.aborted", { coversUpToId });
     return "abort";
   }
+  const observations = observerRun.value;
   if (!observations || observations.length === 0) {
     debugLog("observer.empty", { coversUpToId });
     runtime.observerEmptyBackoff = { sessionIdentity, coverageId, tokensAtEmpty: tokens };
@@ -3152,7 +3209,7 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
     observationTokens: observations.reduce((sum, observation) => sum + observation.tokenCount, 0),
     coversUpToId
   });
-  appendEntry(pi, OM_OBSERVATIONS_RECORDED, data);
+  appendEntry(pi, OM_OBSERVATIONS_RECORDED, { ...data, worker: workerRecord(runtime, "observer", observerRun) });
   debugLog("observer.appended", { count: observations.length, coversUpToId });
   if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
     `Observational memory: ${observations.length} observation${observations.length === 1 ? "" : "s"} recorded`,
@@ -3177,7 +3234,7 @@ async function runReflectorStage(pi, runtime, ctx, resolver) {
     return { outcome: "abort", sameRunReflections: [] };
   }
   const folded = foldLedger(entries);
-  const reflections = await runStageWithFallback(ctx, "reflector", resolved, resolver, (worker) => {
+  const reflectorRun = await runStageWithFallback(ctx, "reflector", resolved, resolver, (worker, onUsage) => {
     const reflectorMemory = boundWorkerMemory(
       folded.reflections,
       folded.activeObservations,
@@ -3194,17 +3251,19 @@ async function runReflectorStage(pi, runtime, ctx, resolver) {
       maxOutputTokens: runtime.config.agentMaxTokens,
       signal: consolidationSignal(runtime),
       thinkingLevel: workerThinkingLevel2(runtime, "reflector", worker),
-      modelRegistry: ctx.modelRegistry
+      modelRegistry: ctx.modelRegistry,
+      onUsage
     });
   }, consolidationSignal(runtime));
   if (wasAborted(runtime)) {
     debugLog("reflector.aborted", {});
     return { outcome: "abort", sameRunReflections: [] };
   }
+  const reflections = reflectorRun.value;
   if (!reflections) return { outcome: "continue", sameRunReflections: [] };
   const data = buildReflectionsRecordedData(reflections, observationCoverageId);
   if (!data) return { outcome: "continue", sameRunReflections: [] };
-  appendEntry(pi, OM_REFLECTIONS_RECORDED, data);
+  appendEntry(pi, OM_REFLECTIONS_RECORDED, { ...data, worker: workerRecord(runtime, "reflector", reflectorRun) });
   return {
     outcome: "continue",
     sameRunReflections: reflections,
@@ -3255,7 +3314,7 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
     return "abort";
   }
   const reflectionsForDropper = mergeReflections(folded.reflections, sameRunReflections);
-  const droppedIds = await runStageWithFallback(ctx, "dropper", resolved, resolver, (worker) => {
+  const dropperRun = await runStageWithFallback(ctx, "dropper", resolved, resolver, (worker, onUsage) => {
     const dropperMemory = boundWorkerMemory(
       reflectionsForDropper,
       folded.activeObservations,
@@ -3274,13 +3333,15 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
       maxOutputTokens: runtime.config.agentMaxTokens,
       signal: consolidationSignal(runtime),
       thinkingLevel: workerThinkingLevel2(runtime, "dropper", worker),
-      modelRegistry: ctx.modelRegistry
+      modelRegistry: ctx.modelRegistry,
+      onUsage
     });
   }, consolidationSignal(runtime));
   if (wasAborted(runtime)) {
     debugLog("dropper.aborted", {});
     return "abort";
   }
+  const droppedIds = dropperRun.value;
   const coversUpToId = earlierCoverageMarkerId(entries, observationCoverageId, sameRunReflectionCoverageId);
   const data = coversUpToId && droppedIds ? buildObservationsDroppedData(droppedIds, coversUpToId) : void 0;
   debugLog("dropper.append", {
@@ -3289,7 +3350,7 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
     dataBuilt: data !== void 0,
     appended: data !== void 0
   });
-  if (data) appendEntry(pi, OM_OBSERVATIONS_DROPPED, data);
+  if (data) appendEntry(pi, OM_OBSERVATIONS_DROPPED, { ...data, worker: workerRecord(runtime, "dropper", dropperRun) });
   return "continue";
 }
 

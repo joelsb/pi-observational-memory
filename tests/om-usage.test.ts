@@ -1,0 +1,74 @@
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+
+// @ts-expect-error plain ESM script without type declarations
+import { summarizeUsage } from "../bin/om-usage.mjs";
+
+const BIN = join(__dirname, "..", "bin", "om-usage");
+const dirs: string[] = [];
+const SECRET_TEXT = "SESSION-TEXT-MUST-NOT-PRINT";
+
+function entry(customType: string, worker?: unknown): string {
+	return JSON.stringify({
+		type: "custom",
+		id: Math.random().toString(16).slice(2),
+		customType,
+		data: { observations: [{ content: SECRET_TEXT }], coversUpToId: "x", ...(worker ? { worker } : {}) },
+	});
+}
+
+function sonnet(stage: string, usage?: Record<string, number>) {
+	return { stage, provider: "anthropic-2", model: "claude-sonnet-5-5", thinking: "high", ...(usage ? { usage } : {}) };
+}
+
+function fixture() {
+	const root = mkdtempSync(join(tmpdir(), "om-usage-"));
+	dirs.push(root);
+	const project = join(root, "--project--");
+	mkdirSync(project);
+	writeFileSync(join(project, "recent.jsonl"), [
+		JSON.stringify({ type: "message", message: { role: "user", content: SECRET_TEXT } }),
+		entry("om.observations.recorded", sonnet("observer", { input: 100, output: 20, cacheRead: 1000, cacheWrite: 50, totalTokens: 1170, cost: 0.5 })),
+		entry("om.observations.recorded", sonnet("observer", { input: 10, output: 2, cost: 0.25 })),
+		entry("om.observations.recorded"),
+		entry("om.reflections.recorded", sonnet("reflector", { input: 7, output: 3 })),
+		entry("om.observations.dropped"),
+		entry("om.folded"),
+		"not json",
+	].join("\n"));
+	const old = join(project, "old.jsonl");
+	writeFileSync(old, entry("om.observations.recorded", sonnet("observer", { input: 999 })));
+	const tenDaysAgo = (Date.now() - 10 * 86_400_000) / 1000;
+	utimesSync(old, tenDaysAgo, tenDaysAgo);
+	return root;
+}
+
+afterEach(() => {
+	for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe("om-usage", () => {
+	it("totals runs and usage per stage and model, counting entries without worker as unrecorded", async () => {
+		const root = fixture();
+		const summary = await summarizeUsage({ sessionsDir: root, days: 3 });
+		expect(summary.files).toBe(1);
+		expect(summary.rows).toEqual([
+			{ stage: "observer", model: "anthropic-2/claude-sonnet-5-5", runs: 2, input: 110, output: 22, cacheRead: 1000, cacheWrite: 50, cost: 0.75 },
+			{ stage: "reflector", model: "anthropic-2/claude-sonnet-5-5", runs: 1, input: 7, output: 3, cacheRead: 0, cacheWrite: 0, cost: 0 },
+		]);
+		expect(summary.unrecorded).toEqual({ observer: 1, reflector: 0, dropper: 1 });
+	});
+
+	it("prints counts only, never session text", () => {
+		const root = fixture();
+		const result = spawnSync(BIN, ["--days", "3", "--dir", root], { encoding: "utf8" });
+		expect(result.status).toBe(0);
+		expect(result.stdout).toContain("observer");
+		expect(result.stdout).toContain("anthropic-2/claude-sonnet-5-5");
+		expect(result.stdout).toMatch(/unrecorded/);
+		expect(result.stdout + result.stderr).not.toContain(SECRET_TEXT);
+	});
+});

@@ -129,7 +129,7 @@ describe("compaction hook synchronous catch-up", () => {
 			maxOutputTokens: 8192,
 			thinkingLevel: "off",
 		}));
-		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, { observations: [gapObs], coversUpToId: "a2" });
+		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, { observations: [gapObs], coversUpToId: "a2", worker: expect.any(Object) });
 		expect(result.compaction.firstKeptEntryId).toBe("u2");
 		expect(result.compaction.details.observations.map((obs: any) => obs.id)).toEqual([
 			"aaaaaaaaaaaa",
@@ -152,6 +152,23 @@ describe("compaction hook synchronous catch-up", () => {
 
 		expect((runtime.resolveModel.mock.calls[0] as unknown[])[1]).toBe("observer");
 		expect(mockAgents.runObserver).toHaveBeenCalledWith(expect.objectContaining({ thinkingLevel: "high" }));
+	});
+
+	it("records the catch-up observer's model and usage on its ledger entry", async () => {
+		const gapObs = observation("cccccccccccc", { sourceEntryIds: ["t1", "a2"], tokenCount: 12 });
+		mockAgents.runObserver.mockImplementationOnce(async (args: any) => {
+			args.onUsage({ input: 40, output: 8, totalTokens: 48, cost: { total: 0.125 } });
+			return [gapObs];
+		});
+		const { run, pi } = setup({ entries: laggingBranch() });
+
+		await run("u2");
+
+		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, {
+			observations: [gapObs],
+			coversUpToId: "a2",
+			worker: { stage: "observer", provider: "gtr7", model: "memory", thinking: "off", usage: { input: 40, output: 8, totalTokens: 48, cost: 0.125 } },
+		});
 	});
 
 	it("falls back to retaining the tail when the observer records nothing", async () => {

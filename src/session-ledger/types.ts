@@ -38,19 +38,42 @@ export type Reflection = {
 	tokenCount: number;
 };
 
+/**
+ * Which model a memory-worker run used and what it cost, written on the ledger
+ * entry the run produced. Optional: entries written before it existed lack it.
+ * Usage is summed over the run's assistant turns; absent fields were not reported.
+ */
+export type WorkerRunRecord = {
+	stage: "observer" | "reflector" | "dropper";
+	provider?: string;
+	model?: string;
+	thinking?: string;
+	usage?: {
+		input?: number;
+		output?: number;
+		cacheRead?: number;
+		cacheWrite?: number;
+		totalTokens?: number;
+		cost?: number;
+	};
+};
+
 export type ObservationsRecordedEntryData = {
 	observations: Observation[];
 	coversUpToId: string;
+	worker?: WorkerRunRecord;
 };
 
 export type ReflectionsRecordedEntryData = {
 	reflections: Reflection[];
 	coversUpToId: string;
+	worker?: WorkerRunRecord;
 };
 
 export type ObservationsDroppedEntryData = {
 	observationIds: string[];
 	coversUpToId: string;
+	worker?: WorkerRunRecord;
 };
 
 /** What started a compaction written by this package's hook. */

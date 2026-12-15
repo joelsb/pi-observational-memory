@@ -224,6 +224,8 @@ Give each memory stage its own model and thinking level:
 
 Each key has the shape of `model` and is validated the same way. Resolution per stage: the stage key, then `model`, then the session model; a configured model missing from Pi's registry is skipped with a warning. Thinking per stage: the stage key's `thinking`, then `model.thinking`, then `low`. `fallbackModel` works the same for every stage. The derived `observerChunkMaxTokens` and `workerMemoryMaxTokens` use the context window of the model of the stage that runs. `/om:status` shows the model and thinking level each stage resolves to.
 
+Every ledger entry a worker writes (`om.observations.recorded`, `om.reflections.recorded`, `om.observations.dropped`) carries `worker: { stage, provider, model, thinking, usage }`, with `usage` (`input`, `output`, `cacheRead`, `cacheWrite`, `totalTokens`, `cost`) summed over the run's turns from what the provider reported. `bin/om-usage --days N` totals runs, tokens and cost per stage and model.
+
 ## `compactionSummaryMaxTokens`
 
 Default: derived — `floor(contextWindow / 8)` of the active session model, or `8000` when the context window is unknown.

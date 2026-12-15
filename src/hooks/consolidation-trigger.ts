@@ -3,6 +3,7 @@ import { runDropper } from "../agents/dropper/agent.js";
 import { observationPoolMetrics } from "../agents/dropper/pool.js";
 import { ObserverStreamError, runObserver } from "../agents/observer/agent.js";
 import { runReflector } from "../agents/reflector/agent.js";
+import { createUsageAccumulator, type UsageSink, type WorkerUsage, workerRunRecord } from "../agents/worker-usage.js";
 import { debugLog, withDebugLogContext } from "../debug-log.js";
 import { resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens, workerThinkingLevel as configWorkerThinkingLevel } from "../config.js";
 import type { ConsolidationPhase, ResolveCtx, ResolveResult, Runtime } from "../runtime.js";
@@ -30,6 +31,7 @@ import {
 	type Observation,
 	type Reflection,
 	type V3MemoryCustomType,
+	type WorkerRunRecord,
 } from "../session-ledger/index.js";
 
 type ResolvedModel = Extract<ResolveResult, { ok: true }>;
@@ -177,6 +179,14 @@ function observerChunkContextWindow(runtime: Runtime, ctx: ConsolidationCtx, res
 	return Math.min(usablePrimary, usableFallback);
 }
 
+/** One finished worker attempt: its result, the model it ran on, and its summed usage. */
+type StageRun<T> = { value: T; worker: ResolvedModel; usage: WorkerUsage | undefined };
+
+/** What a worker run records on the ledger entry it writes (see {@link WorkerRunRecord}). */
+function workerRecord(runtime: Runtime, stage: ConsolidationPhase, run: StageRun<unknown>): WorkerRunRecord {
+	return workerRunRecord(stage, run.worker.model, workerThinkingLevel(runtime, stage, run.worker), run.usage);
+}
+
 type ModelResolver = {
 	resolve: (stage: ConsolidationPhase) => Promise<ResolvedModel | undefined>;
 	/** Resolve the configured fallback, caching it for the rest of the pass. */
@@ -252,18 +262,24 @@ function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolv
  * configured fallback model when the call throws. A stage that already resolved
  * through the fallback (resolution-time fallback) is not retried again — its error
  * is final. The last error thrown is what the caller sees, so the existing
- * stream-error classification and failure recording stay intact.
+ * stream-error classification and failure recording stay intact. Usage is
+ * summed per attempt; the returned run carries the attempt that succeeded.
  */
 async function runStageWithFallback<T>(
 	ctx: ConsolidationCtx,
 	stage: ConsolidationPhase,
 	resolved: ResolvedModel,
 	resolver: ModelResolver,
-	work: (model: ResolvedModel) => Promise<T>,
+	work: (model: ResolvedModel, onUsage: UsageSink) => Promise<T>,
 	signal?: AbortSignal,
-): Promise<T> {
+): Promise<StageRun<T>> {
+	const attempt = async (worker: ResolvedModel): Promise<StageRun<T>> => {
+		const usage = createUsageAccumulator();
+		const value = await work(worker, usage.add);
+		return { value, worker, usage: usage.total() };
+	};
 	try {
-		return await work(resolved);
+		return await attempt(resolved);
 	} catch (primaryError) {
 		// An aborted run (consolidateWhenIdle yielding to the session) is not a
 		// model failure: retrying with the fallback would defeat the abort.
@@ -283,7 +299,7 @@ async function runStageWithFallback<T>(
 				"warning",
 			);
 		}
-		return await work(fallback);
+		return await attempt(fallback);
 	}
 }
 
@@ -515,9 +531,9 @@ async function runObserverStage(
 		omittedObservations: memory.omittedObservations,
 	});
 
-	let observations: Observation[] | undefined;
+	let observerRun: StageRun<Observation[] | undefined>;
 	try {
-		observations = await runStageWithFallback(ctx, "observer", resolved, resolver, (worker) => runObserver({
+		observerRun = await runStageWithFallback(ctx, "observer", resolved, resolver, (worker, onUsage) => runObserver({
 			model: worker.model as any,
 			apiKey: worker.apiKey,
 			headers: worker.headers,
@@ -531,6 +547,7 @@ async function runObserverStage(
 			signal: consolidationSignal(runtime),
 			thinkingLevel: workerThinkingLevel(runtime, "observer", worker),
 			modelRegistry: ctx.modelRegistry,
+			onUsage,
 		}), consolidationSignal(runtime));
 	} catch (error) {
 		if (wasAborted(runtime)) {
@@ -549,6 +566,7 @@ async function runObserverStage(
 		debugLog("observer.aborted", { coversUpToId });
 		return "abort";
 	}
+	const observations = observerRun.value;
 	if (!observations || observations.length === 0) {
 		// Deliberate empty: routine info, not a warning, and back off re-fires
 		// over the same span (#23).
@@ -569,7 +587,7 @@ async function runObserverStage(
 		observationTokens: observations.reduce((sum, observation) => sum + observation.tokenCount, 0),
 		coversUpToId,
 	});
-	appendEntry(pi, OM_OBSERVATIONS_RECORDED, data);
+	appendEntry(pi, OM_OBSERVATIONS_RECORDED, { ...data, worker: workerRecord(runtime, "observer", observerRun) });
 	debugLog("observer.appended", { count: observations.length, coversUpToId });
 	if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
 		`Observational memory: ${observations.length} observation${observations.length === 1 ? "" : "s"} recorded`,
@@ -603,7 +621,7 @@ async function runReflectorStage(
 	}
 
 	const folded = foldLedger(entries);
-	const reflections = await runStageWithFallback(ctx, "reflector", resolved, resolver, (worker) => {
+	const reflectorRun = await runStageWithFallback(ctx, "reflector", resolved, resolver, (worker, onUsage) => {
 		const reflectorMemory = boundWorkerMemory(
 			folded.reflections,
 			folded.activeObservations,
@@ -621,17 +639,19 @@ async function runReflectorStage(
 			signal: consolidationSignal(runtime),
 			thinkingLevel: workerThinkingLevel(runtime, "reflector", worker),
 			modelRegistry: ctx.modelRegistry,
+			onUsage,
 		});
 	}, consolidationSignal(runtime));
 	if (wasAborted(runtime)) {
 		debugLog("reflector.aborted", {});
 		return { outcome: "abort", sameRunReflections: [] };
 	}
+	const reflections = reflectorRun.value;
 	if (!reflections) return { outcome: "continue", sameRunReflections: [] };
 
 	const data = buildReflectionsRecordedData(reflections, observationCoverageId);
 	if (!data) return { outcome: "continue", sameRunReflections: [] };
-	appendEntry(pi, OM_REFLECTIONS_RECORDED, data);
+	appendEntry(pi, OM_REFLECTIONS_RECORDED, { ...data, worker: workerRecord(runtime, "reflector", reflectorRun) });
 	return {
 		outcome: "continue",
 		sameRunReflections: reflections,
@@ -694,7 +714,7 @@ async function runDropperStage(
 	}
 
 	const reflectionsForDropper = mergeReflections(folded.reflections, sameRunReflections);
-	const droppedIds = await runStageWithFallback(ctx, "dropper", resolved, resolver, (worker) => {
+	const dropperRun = await runStageWithFallback(ctx, "dropper", resolved, resolver, (worker, onUsage) => {
 		// The dropper prunes old observations, so it sees the oldest ones that fit.
 		const dropperMemory = boundWorkerMemory(
 			reflectionsForDropper,
@@ -715,12 +735,14 @@ async function runDropperStage(
 			signal: consolidationSignal(runtime),
 			thinkingLevel: workerThinkingLevel(runtime, "dropper", worker),
 			modelRegistry: ctx.modelRegistry,
+			onUsage,
 		});
 	}, consolidationSignal(runtime));
 	if (wasAborted(runtime)) {
 		debugLog("dropper.aborted", {});
 		return "abort";
 	}
+	const droppedIds = dropperRun.value;
 	const coversUpToId = earlierCoverageMarkerId(entries, observationCoverageId, sameRunReflectionCoverageId);
 	const data = coversUpToId && droppedIds ? buildObservationsDroppedData(droppedIds, coversUpToId) : undefined;
 	debugLog("dropper.append", {
@@ -729,6 +751,6 @@ async function runDropperStage(
 		dataBuilt: data !== undefined,
 		appended: data !== undefined,
 	});
-	if (data) appendEntry(pi, OM_OBSERVATIONS_DROPPED, data);
+	if (data) appendEntry(pi, OM_OBSERVATIONS_DROPPED, { ...data, worker: workerRecord(runtime, "dropper", dropperRun) });
 	return "continue";
 }

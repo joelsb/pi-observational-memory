@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { runObserver } from "../agents/observer/agent.js";
+import { createUsageAccumulator, workerRunRecord } from "../agents/worker-usage.js";
 import { resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens, workerThinkingLevel } from "../config.js";
 import { debugLog } from "../debug-log.js";
 import type { Runtime } from "../runtime.js";
@@ -90,6 +91,8 @@ export async function catchUpObserver(args: CatchUpArgs): Promise<CatchUpResult>
 		debugLog("compaction.catch_up.chunk", { chunkIndex, sourceEntryCount: sourceEntryIds.length, estimatedTokens, coversUpToId });
 
 		let observations;
+		const usage = createUsageAccumulator();
+		const thinkingLevel = workerThinkingLevel(runtime.config, "observer", resolved.fallbackUsed);
 		try {
 			observations = await runObserver({
 				model: resolved.model as any,
@@ -103,7 +106,8 @@ export async function catchUpObserver(args: CatchUpArgs): Promise<CatchUpResult>
 				signal,
 				maxTurns: runtime.config.agentMaxTurns,
 				maxOutputTokens: runtime.config.agentMaxTokens,
-				thinkingLevel: workerThinkingLevel(runtime.config, "observer", resolved.fallbackUsed),
+				thinkingLevel,
+				onUsage: usage.add,
 				modelRegistry: ctx.modelRegistry as any,
 			});
 		} catch (error) {
@@ -120,7 +124,7 @@ export async function catchUpObserver(args: CatchUpArgs): Promise<CatchUpResult>
 			return { ...result, stoppedBecause: "empty" };
 		}
 
-		pi.appendEntry(OM_OBSERVATIONS_RECORDED, data);
+		pi.appendEntry(OM_OBSERVATIONS_RECORDED, { ...data, worker: workerRunRecord("observer", resolved.model, thinkingLevel, usage.total()) });
 		result.chunksRecorded++;
 		debugLog("compaction.catch_up.recorded", { chunkIndex, count: observations!.length, coversUpToId });
 

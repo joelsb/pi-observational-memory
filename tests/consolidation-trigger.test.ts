@@ -296,7 +296,7 @@ describe("V3 consolidation trigger", () => {
 			maxTurns: 9,
 			thinkingLevel: "minimal",
 		}));
-		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, { observations: [obs], coversUpToId: "raw-1" });
+		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, { observations: [obs], coversUpToId: "raw-1", worker: expect.any(Object) });
 	});
 
 	it("forwards OAuth-shaped auth (headers, no apiKey) to the observer agent", async () => {
@@ -318,7 +318,7 @@ describe("V3 consolidation trigger", () => {
 			apiKey: undefined,
 			headers: { Authorization: "Bearer oauth-token" },
 		}));
-		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, { observations: [obs], coversUpToId: "raw-1" });
+		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, { observations: [obs], coversUpToId: "raw-1", worker: expect.any(Object) });
 	});
 
 	it("adds x-opencode-session headers for opencode-go worker models", async () => {
@@ -339,7 +339,7 @@ describe("V3 consolidation trigger", () => {
 			apiKey: "go-key",
 			headers: { "x-opencode-session": "session-abc", "x-opencode-client": "pi" },
 		}));
-		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, { observations: [obs], coversUpToId: "raw-1" });
+		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, { observations: [obs], coversUpToId: "raw-1", worker: expect.any(Object) });
 	});
 
 	it("merges x-opencode-session with existing auth headers and preserves them", async () => {
@@ -421,7 +421,7 @@ describe("V3 consolidation trigger", () => {
 		await runLaunchedWork();
 
 		expect(mockAgents.runObserver).toHaveBeenCalledWith(expect.objectContaining({ allowedSourceEntryIds: ["raw-2", "raw-3"] }));
-		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, { observations: [newObs], coversUpToId: "raw-3" });
+		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, { observations: [newObs], coversUpToId: "raw-3", worker: expect.any(Object) });
 	});
 
 	it("observer no-output appends nothing and does not fake observation coverage", async () => {
@@ -603,8 +603,8 @@ describe("V3 consolidation trigger", () => {
 		expect(mockAgents.runObserver).toHaveBeenCalled();
 		expect(mockAgents.runReflector).toHaveBeenCalledWith(expect.objectContaining({ observations: [obsA] }));
 		expect(mockAgents.runObserver.mock.invocationCallOrder[0]).toBeLessThan(mockAgents.runReflector.mock.invocationCallOrder[0]);
-		expect(pi.appendEntry.mock.calls[0]).toEqual([OM_OBSERVATIONS_RECORDED, { observations: [obsA], coversUpToId: "raw-1" }]);
-		expect(pi.appendEntry.mock.calls[1]).toEqual([OM_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-1" }]);
+		expect(pi.appendEntry.mock.calls[0]).toEqual([OM_OBSERVATIONS_RECORDED, { observations: [obsA], coversUpToId: "raw-1", worker: expect.any(Object) }]);
+		expect(pi.appendEntry.mock.calls[1]).toEqual([OM_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-1", worker: expect.any(Object) }]);
 	});
 
 	it("runs reflector-only and appends non-empty reflections", async () => {
@@ -623,7 +623,7 @@ describe("V3 consolidation trigger", () => {
 
 		expect(mockAgents.runReflector).toHaveBeenCalledWith(expect.objectContaining({ observations: [obsA], maxTurns: 9, thinkingLevel: "minimal" }));
 		expect(mockAgents.runDropper).not.toHaveBeenCalled();
-		expect(pi.appendEntry).toHaveBeenCalledWith(OM_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-1" });
+		expect(pi.appendEntry).toHaveBeenCalledWith(OM_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-1", worker: expect.any(Object) });
 	});
 
 	it("runs dropper after same-run non-empty reflector output and appends non-empty drops", async () => {
@@ -642,8 +642,8 @@ describe("V3 consolidation trigger", () => {
 
 		expect(mockAgents.runReflector).toHaveBeenCalled();
 		expect(mockAgents.runDropper).toHaveBeenCalledWith(expect.objectContaining({ reflections: [newRef], observations: [obsA] }));
-		expect(pi.appendEntry.mock.calls[0]).toEqual([OM_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-1" }]);
-		expect(pi.appendEntry.mock.calls[1]).toEqual([OM_OBSERVATIONS_DROPPED, { observationIds: ["aaaaaaaaaaaa"], coversUpToId: "raw-1" }]);
+		expect(pi.appendEntry.mock.calls[0]).toEqual([OM_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-1", worker: expect.any(Object) }]);
+		expect(pi.appendEntry.mock.calls[1]).toEqual([OM_OBSERVATIONS_DROPPED, { observationIds: ["aaaaaaaaaaaa"], coversUpToId: "raw-1", worker: expect.any(Object) }]);
 	});
 
 	it("resolves each stage's own model and thinking level", async () => {
@@ -676,6 +676,59 @@ describe("V3 consolidation trigger", () => {
 		expect(mockAgents.runObserver).toHaveBeenCalledWith(expect.objectContaining({ model: expect.objectContaining({ id: "observer" }), thinkingLevel: "high" }));
 		expect(mockAgents.runReflector).toHaveBeenCalledWith(expect.objectContaining({ model: expect.objectContaining({ id: "reflector" }), thinkingLevel: "medium" }));
 		expect(mockAgents.runDropper).toHaveBeenCalledWith(expect.objectContaining({ model: expect.objectContaining({ id: "dropper" }), thinkingLevel: "minimal" }));
+	});
+
+	it("records the stage, model, thinking and summed usage on every worker ledger entry", async () => {
+		const newObs = observation("dddddddddddd", { sourceEntryIds: ["raw-2"], tokenCount: 4 });
+		const newRef = reflection("ffffffffffff", ["aaaaaaaaaaaa"]);
+		const turn = { input: 10, output: 5, cacheRead: 100, cacheWrite: 20, totalTokens: 135, cost: { total: 0.25 } };
+		mockAgents.runObserver.mockImplementationOnce(async (args: any) => {
+			args.onUsage(turn);
+			args.onUsage(turn);
+			return [newObs];
+		});
+		mockAgents.runReflector.mockImplementationOnce(async (args: any) => {
+			args.onUsage({ input: 7, output: 3 });
+			return [newRef];
+		});
+		mockAgents.runDropper.mockImplementationOnce(async () => ["aaaaaaaaaaaa"]);
+		const entries = [
+			textCustomMessage("raw-1", "aaaaaaaa"),
+			observationsRecordedEntry("om-obs", { observations: [obsA], coversUpToId: "raw-1" }),
+			textCustomMessage("raw-2", "bbbbbbbb"),
+		];
+		const { fire, runLaunchedWork, runtime, pi } = setup({ entries, observationsPoolTargetTokens: 5 });
+		Object.assign(runtime.config, { observerModel: { provider: "anthropic-2", id: "obs", thinking: "high" } });
+		runtime.resolveModel.mockImplementation(async (_ctx: unknown, stage?: string) => ({
+			ok: true,
+			model: { provider: "anthropic-2", id: `${stage}-model`, reasoning: true },
+			apiKey: "key",
+		}) as any);
+
+		fire();
+		await runLaunchedWork();
+
+		const byType = Object.fromEntries(pi.appendEntry.mock.calls.map(([type, data]: any[]) => [type, data]));
+		expect(byType[OM_OBSERVATIONS_RECORDED].worker).toEqual({
+			stage: "observer",
+			provider: "anthropic-2",
+			model: "observer-model",
+			thinking: "high",
+			usage: { input: 20, output: 10, cacheRead: 200, cacheWrite: 40, totalTokens: 270, cost: 0.5 },
+		});
+		expect(byType[OM_REFLECTIONS_RECORDED].worker).toEqual({
+			stage: "reflector",
+			provider: "anthropic-2",
+			model: "reflector-model",
+			thinking: "minimal",
+			usage: { input: 7, output: 3 },
+		});
+		expect(byType[OM_OBSERVATIONS_DROPPED].worker).toEqual({
+			stage: "dropper",
+			provider: "anthropic-2",
+			model: "dropper-model",
+			thinking: "minimal",
+		});
 	});
 
 	it("does not launch dropper-only work when active pool is over target", () => {
@@ -738,8 +791,8 @@ describe("V3 consolidation trigger", () => {
 		fire();
 		await runLaunchedWork();
 
-		expect(pi.appendEntry.mock.calls[0]).toEqual([OM_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-2" }]);
-		expect(pi.appendEntry.mock.calls[1]).toEqual([OM_OBSERVATIONS_DROPPED, { observationIds: ["bbbbbbbbbbbb"], coversUpToId: "raw-2" }]);
+		expect(pi.appendEntry.mock.calls[0]).toEqual([OM_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-2", worker: expect.any(Object) }]);
+		expect(pi.appendEntry.mock.calls[1]).toEqual([OM_OBSERVATIONS_DROPPED, { observationIds: ["bbbbbbbbbbbb"], coversUpToId: "raw-2", worker: expect.any(Object) }]);
 	});
 
 	it("does not bootstrap dropper without same-run reflection output", async () => {
@@ -789,8 +842,8 @@ describe("V3 consolidation trigger", () => {
 		await runLaunchedWork();
 
 		expect(mockAgents.runDropper).toHaveBeenCalledWith(expect.objectContaining({ reflections: [newRef] }));
-		expect(pi.appendEntry.mock.calls[0]).toEqual([OM_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-2" }]);
-		expect(pi.appendEntry.mock.calls[1]).toEqual([OM_OBSERVATIONS_DROPPED, { observationIds: ["bbbbbbbbbbbb"], coversUpToId: "raw-2" }]);
+		expect(pi.appendEntry.mock.calls[0]).toEqual([OM_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-2", worker: expect.any(Object) }]);
+		expect(pi.appendEntry.mock.calls[1]).toEqual([OM_OBSERVATIONS_DROPPED, { observationIds: ["bbbbbbbbbbbb"], coversUpToId: "raw-2", worker: expect.any(Object) }]);
 	});
 
 	it("does not use appended reflection entry id for drop coverage when appendEntry returns no id", async () => {
@@ -808,7 +861,7 @@ describe("V3 consolidation trigger", () => {
 		fire();
 		await runLaunchedWork();
 
-		expect(pi.appendEntry.mock.calls[1]).toEqual([OM_OBSERVATIONS_DROPPED, { observationIds: ["bbbbbbbbbbbb"], coversUpToId: "raw-2" }]);
+		expect(pi.appendEntry.mock.calls[1]).toEqual([OM_OBSERVATIONS_DROPPED, { observationIds: ["bbbbbbbbbbbb"], coversUpToId: "raw-2", worker: expect.any(Object) }]);
 	});
 
 	it("appends no empty reflection or drop entries", async () => {
@@ -853,7 +906,7 @@ describe("V3 consolidation trigger", () => {
 		await dropperFailure.runLaunchedWork();
 		expect(dropperFailure.runtime.lastDropperError).toBe("drop failed");
 		expect(dropperFailure.pi.appendEntry).toHaveBeenCalledTimes(1);
-		expect(dropperFailure.pi.appendEntry).toHaveBeenCalledWith(OM_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-1" });
+		expect(dropperFailure.pi.appendEntry).toHaveBeenCalledWith(OM_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-1", worker: expect.any(Object) });
 	});
 
 	describe("fallback model retry", () => {
@@ -882,7 +935,7 @@ describe("V3 consolidation trigger", () => {
 				thinkingLevel: "high",
 			}));
 			expect(runtime.resolveFallbackModel).not.toHaveBeenCalled();
-			expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, { observations: [obs], coversUpToId: "raw-1" });
+			expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, { observations: [obs], coversUpToId: "raw-1", worker: expect.any(Object) });
 		});
 
 		it("retries the observer once with the fallback model after a primary stream error", async () => {
@@ -906,7 +959,7 @@ describe("V3 consolidation trigger", () => {
 				apiKey: "go-key",
 				headers: { "x-opencode-session": "session-1", "x-opencode-client": "pi" },
 			}));
-			expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, { observations: [obs], coversUpToId: "raw-1" });
+			expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, { observations: [obs], coversUpToId: "raw-1", worker: expect.any(Object) });
 			expect(runtime.lastObserverError).toBeUndefined();
 			expect(ctx.ui.notify).toHaveBeenCalledWith(
 				expect.stringContaining("retrying with fallback model"),
@@ -976,7 +1029,7 @@ describe("V3 consolidation trigger", () => {
 			await runLaunchedWork();
 
 			expect(mockAgents.runReflector).toHaveBeenCalledTimes(2);
-			expect(pi.appendEntry).toHaveBeenCalledWith(OM_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-1" });
+			expect(pi.appendEntry).toHaveBeenCalledWith(OM_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-1", worker: expect.any(Object) });
 		});
 
 		it("retries the dropper once with the fallback model after a primary error", async () => {
@@ -1001,8 +1054,8 @@ describe("V3 consolidation trigger", () => {
 			expect(runtime.lastDropperError).toBeUndefined();
 			expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("dropper failed (primary down); retrying with fallback model"), "warning");
 			expect(pi.appendEntry.mock.calls).toEqual([
-				[OM_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-1" }],
-				[OM_OBSERVATIONS_DROPPED, { observationIds: ["aaaaaaaaaaaa"], coversUpToId: "raw-1" }],
+				[OM_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-1", worker: expect.any(Object) }],
+				[OM_OBSERVATIONS_DROPPED, { observationIds: ["aaaaaaaaaaaa"], coversUpToId: "raw-1", worker: expect.any(Object) }],
 			]);
 		});
 
@@ -1102,7 +1155,7 @@ describe("observer chunk cap", () => {
 
 		// Only the oldest entry fits under the cap; coverage advances to it, not to the backlog tail.
 		expect(mockAgents.runObserver).toHaveBeenNthCalledWith(1, expect.objectContaining({ allowedSourceEntryIds: ["raw-1"] }));
-		expect(pi.appendEntry).toHaveBeenNthCalledWith(1, OM_OBSERVATIONS_RECORDED, { observations: [first], coversUpToId: "raw-1" });
+		expect(pi.appendEntry).toHaveBeenNthCalledWith(1, OM_OBSERVATIONS_RECORDED, { observations: [first], coversUpToId: "raw-1", worker: expect.any(Object) });
 
 		// The next run continues from the advanced coverage.
 		runtime.consolidationInFlight = false;
@@ -1110,7 +1163,7 @@ describe("observer chunk cap", () => {
 		await runLaunchedWork();
 
 		expect(mockAgents.runObserver).toHaveBeenNthCalledWith(2, expect.objectContaining({ allowedSourceEntryIds: ["raw-2"] }));
-		expect(pi.appendEntry).toHaveBeenNthCalledWith(2, OM_OBSERVATIONS_RECORDED, { observations: [second], coversUpToId: "raw-2" });
+		expect(pi.appendEntry).toHaveBeenNthCalledWith(2, OM_OBSERVATIONS_RECORDED, { observations: [second], coversUpToId: "raw-2", worker: expect.any(Object) });
 	});
 
 	it("bounds one oversized tool result, preserves provenance, and continues on the next run", async () => {
@@ -1146,7 +1199,7 @@ describe("observer chunk cap", () => {
 		expect(firstCall.chunk).toContain(":TAIL");
 		expect(firstCall.chunk).toContain("middle omitted: source exceeds observer input budget");
 		expect(firstCall.chunk).not.toContain("raw-next");
-		expect(pi.appendEntry).toHaveBeenNthCalledWith(1, OM_OBSERVATIONS_RECORDED, { observations: [first], coversUpToId: "raw-huge" });
+		expect(pi.appendEntry).toHaveBeenNthCalledWith(1, OM_OBSERVATIONS_RECORDED, { observations: [first], coversUpToId: "raw-huge", worker: expect.any(Object) });
 
 		// The source id still points at the full ledger entry; the next run starts
 		// after it instead of retrying the oversized input forever.
@@ -1155,7 +1208,7 @@ describe("observer chunk cap", () => {
 		await runLaunchedWork();
 
 		expect(mockAgents.runObserver).toHaveBeenNthCalledWith(2, expect.objectContaining({ allowedSourceEntryIds: ["raw-next"] }));
-		expect(pi.appendEntry).toHaveBeenNthCalledWith(2, OM_OBSERVATIONS_RECORDED, { observations: [second], coversUpToId: "raw-next" });
+		expect(pi.appendEntry).toHaveBeenNthCalledWith(2, OM_OBSERVATIONS_RECORDED, { observations: [second], coversUpToId: "raw-next", worker: expect.any(Object) });
 	});
 
 	it("derives the cap from the resolved model's context window when not configured", async () => {
