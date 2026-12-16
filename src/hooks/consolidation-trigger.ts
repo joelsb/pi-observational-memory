@@ -3,6 +3,7 @@ import { runDropper } from "../agents/dropper/agent.js";
 import { observationPoolMetrics } from "../agents/dropper/pool.js";
 import { ObserverStreamError, runObserver } from "../agents/observer/agent.js";
 import { runReflector } from "../agents/reflector/agent.js";
+import { isRotatableError } from "../account-pool.js";
 import { createUsageAccumulator, type UsageSink, type WorkerUsage, workerRunRecord } from "../agents/worker-usage.js";
 import { debugLog, withDebugLogContext } from "../debug-log.js";
 import { resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens, workerThinkingLevel as configWorkerThinkingLevel } from "../config.js";
@@ -167,7 +168,15 @@ function workerThinkingLevel(runtime: Runtime, stage: ConsolidationPhase, resolv
  * configured this is exactly the primary model's window.
  */
 function observerChunkContextWindow(runtime: Runtime, ctx: ConsolidationCtx, resolved: ResolvedModel): number | undefined {
-	const primary = (resolved.model as { contextWindow?: number } | undefined)?.contextWindow;
+	let primary = (resolved.model as { contextWindow?: number } | undefined)?.contextWindow;
+	// A pooled stage may rotate mid-run to any account in its pool, possibly on
+	// another provider: size the chunk for the smallest window among them.
+	if (resolved.pooled === true && typeof runtime.stagePool === "function") {
+		for (const candidate of runtime.stagePool("observer")?.candidates ?? []) {
+			const window = (ctx.modelRegistry.find?.(candidate.provider, candidate.id) as { contextWindow?: number } | undefined)?.contextWindow;
+			if (typeof window === "number" && window > 0 && !(typeof primary === "number" && primary > 0 && primary <= window)) primary = window;
+		}
+	}
 	const fallback = runtime.config.fallbackModel;
 	if (!fallback) return primary;
 	const fallbackModel = ctx.modelRegistry.find?.(fallback.provider, fallback.id) as { contextWindow?: number } | undefined;
@@ -179,18 +188,24 @@ function observerChunkContextWindow(runtime: Runtime, ctx: ConsolidationCtx, res
 	return Math.min(usablePrimary, usableFallback);
 }
 
-/** One finished worker attempt: its result, the model it ran on, and its summed usage. */
-type StageRun<T> = { value: T; worker: ResolvedModel; usage: WorkerUsage | undefined };
+/**
+ * One finished worker attempt: its result, the model it ran on, its summed
+ * usage, and, for a pooled stage, how many accounts it rotated past.
+ */
+type StageRun<T> = { value: T; worker: ResolvedModel; usage: WorkerUsage | undefined; rotations?: number };
 
 /** What a worker run records on the ledger entry it writes (see {@link WorkerRunRecord}). */
 function workerRecord(runtime: Runtime, stage: ConsolidationPhase, run: StageRun<unknown>): WorkerRunRecord {
-	return workerRunRecord(stage, run.worker.model, workerThinkingLevel(runtime, stage, run.worker), run.usage);
+	const record = workerRunRecord(stage, run.worker.model, workerThinkingLevel(runtime, stage, run.worker), run.usage);
+	return run.rotations === undefined ? record : { ...record, rotations: run.rotations };
 }
 
 type ModelResolver = {
 	resolve: (stage: ConsolidationPhase) => Promise<ResolvedModel | undefined>;
 	/** Resolve the configured fallback, caching it for the rest of the pass. */
 	resolveFallback: (stage: ConsolidationPhase) => Promise<ResolvedModel | undefined>;
+	/** Skip a pooled account that just failed and resolve the stage's next account. */
+	rotate: (stage: ConsolidationPhase, failedProvider: string) => Promise<ResolvedModel | undefined>;
 };
 
 function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolver {
@@ -254,8 +269,27 @@ function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolv
 		return resolved;
 	};
 
-	return { resolve, resolveFallback };
+	const rotate = async (stage: ConsolidationPhase, failedProvider: string): Promise<ResolvedModel | undefined> => {
+		if (typeof runtime.rotateAccount !== "function") return undefined;
+		const result = await runtime.rotateAccount({
+			model: ctx.model,
+			modelRegistry: ctx.modelRegistry,
+			hasUI: ctx.hasUI,
+			ui: ctx.ui,
+		}, stage, failedProvider);
+		if (!result.ok) {
+			debugLog(`${stage}.rotation_exhausted`, { reason: result.reason });
+			return undefined;
+		}
+		cached.set(stage, result);
+		return workerHeadersFor(ctx, result);
+	};
+
+	return { resolve, resolveFallback, rotate };
 }
+
+/** Upper bound on account rotations in one stage run; the pool itself is the real limit. */
+const MAX_ROTATIONS = 16;
 
 /**
  * Run one worker stage against the resolved primary model, retrying once with the
@@ -273,18 +307,44 @@ async function runStageWithFallback<T>(
 	work: (model: ResolvedModel, onUsage: UsageSink) => Promise<T>,
 	signal?: AbortSignal,
 ): Promise<StageRun<T>> {
+	let rotations = 0;
 	const attempt = async (worker: ResolvedModel): Promise<StageRun<T>> => {
 		const usage = createUsageAccumulator();
 		const value = await work(worker, usage.add);
-		return { value, worker, usage: usage.total() };
+		const run: StageRun<T> = { value, worker, usage: usage.total() };
+		if (resolved.pooled === true) run.rotations = rotations;
+		return run;
 	};
+	let current = resolved;
 	try {
-		return await attempt(resolved);
+		for (;;) {
+			try {
+				return await attempt(current);
+			} catch (error) {
+				// Rate limit, quota or auth on a pooled account: the next account may
+				// serve the same call. Anything else falls through to the fallback.
+				const message = error instanceof Error ? error.message : String(error);
+				if (signal?.aborted || current.pooled !== true || !isRotatableError(message) || rotations >= MAX_ROTATIONS) throw error;
+				const failedProvider = (current.model as { provider?: string })?.provider ?? "unknown";
+				const next = await resolver.rotate(stage, failedProvider);
+				if (!next) throw error;
+				rotations += 1;
+				const nextProvider = (next.model as { provider?: string })?.provider;
+				debugLog(`${stage}.account_rotated`, { from: failedProvider, to: nextProvider, rotations });
+				if (ctx.hasUI && ctx.ui) {
+					ctx.ui.notify(
+						`Observational memory: ${stage} account ${failedProvider} unavailable; rotating to ${nextProvider}`,
+						"warning",
+					);
+				}
+				current = next;
+			}
+		}
 	} catch (primaryError) {
 		// An aborted run (consolidateWhenIdle yielding to the session) is not a
 		// model failure: retrying with the fallback would defeat the abort.
 		if (signal?.aborted) throw primaryError;
-		if (resolved.fallbackUsed === true) throw primaryError;
+		if (current.fallbackUsed === true) throw primaryError;
 		const fallback = await resolver.resolveFallback(stage);
 		if (!fallback) throw primaryError;
 		const message = primaryError instanceof Error ? primaryError.message : String(primaryError);

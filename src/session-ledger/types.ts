@@ -48,6 +48,8 @@ export type WorkerRunRecord = {
 	provider?: string;
 	model?: string;
 	thinking?: string;
+	/** Pooled (tier) stages only: accounts rotated past after a rate-limit, quota or auth failure. */
+	rotations?: number;
 	usage?: {
 		input?: number;
 		output?: number;

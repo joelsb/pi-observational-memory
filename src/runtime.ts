@@ -1,4 +1,6 @@
-import { type Config, type ConfiguredModel, DEFAULTS, loadConfig, type MemoryStage, stageOverride } from "./config.js";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { poolCandidates, readExhaustedLedger, readMultiPass, type StagePool } from "./account-pool.js";
+import { type Config, type ConfiguredModel, DEFAULTS, isTierModel, loadConfig, type MemoryStage, stageOverride } from "./config.js";
 import { debugLog } from "./debug-log.js";
 
 export type ResolveResult =
@@ -13,6 +15,8 @@ export type ResolveResult =
 			fallbackUsed?: boolean;
 			/** Primary failure reason recorded when `fallbackUsed` is true. */
 			primaryFailure?: string;
+			/** True when this model came from the stage's account pool (tier config), so a rate-limit failure may rotate. */
+			pooled?: boolean;
 	  }
 	| { ok: false; reason: string };
 
@@ -139,6 +143,10 @@ export class Runtime {
 	lastObserverError: string | undefined;
 	lastReflectorError: string | undefined;
 	lastDropperError: string | undefined;
+	/** provider -> epoch ms a worker call last failed on it with a rotatable error (see `rotateAccount`). */
+	accountFailedAt = new Map<string, number>();
+	/** Agent dir holding multi-pass.json; overridable for tests. */
+	agentDir: string | undefined;
 	/** provider -> epoch ms of the last availability re-check (see `recheckProviderCredential`). */
 	availabilityRecheckedAt = new Map<string, number>();
 	/** Deliberate-empty backoff (#23): skip observer re-fires over the same span until enough new tokens arrive. */
@@ -165,7 +173,8 @@ export class Runtime {
 	 * configured-but-broken fallback both reasons are reported.
 	 */
 	async resolveModel(ctx: ResolveCtx, stage?: MemoryStage): Promise<ResolveResult> {
-		const primary = await this.resolvePrimaryModel(ctx, stage);
+		const pool = stage ? this.stagePool(stage) : undefined;
+		const primary = pool ? await this.resolvePooled(ctx, pool) : await this.resolvePrimaryModel(ctx, stage);
 		if (primary.ok) return primary;
 		const fallback = await this.resolveFallbackModel(ctx, stage);
 		if (!fallback.ok) {
@@ -187,6 +196,63 @@ export class Runtime {
 	}
 
 	/**
+	 * The stage's account pool when its config is a tier (`{tier}`) and
+	 * pi-multi-pass's multi-pass.json exists; undefined means the stage resolves
+	 * exactly as before. Re-read on every call so ledger and config edits apply.
+	 */
+	stagePool(stage: MemoryStage, now = Date.now()): StagePool | undefined {
+		const override = stageOverride(this.config, stage);
+		if (!isTierModel(override)) return undefined;
+		const agentDir = this.agentDir ?? getAgentDir();
+		const multiPass = readMultiPass(agentDir);
+		if (!multiPass) return undefined;
+		return poolCandidates({
+			multiPass,
+			tier: override.tier,
+			chain: this.config.chain,
+			ledger: readExhaustedLedger(agentDir),
+			failedAt: this.accountFailedAt,
+			now,
+		});
+	}
+
+	/** The first pool account that is in Pi's registry and has usable auth. */
+	private async resolvePooled(ctx: ResolveCtx, pool: StagePool): Promise<ResolveResult> {
+		const reasons: string[] = [];
+		for (const candidate of pool.candidates) {
+			const model = ctx.modelRegistry.find(candidate.provider, candidate.id);
+			if (!model) {
+				reasons.push(`${candidate.provider}/${candidate.id} not found`);
+				continue;
+			}
+			const result = await this.resolveCandidate(ctx, model);
+			if (result.ok) return { ...result, pooled: true };
+			reasons.push(result.reason);
+		}
+		const skipped = pool.skipped.map((skip) => `${skip.provider} ${skip.reason}`);
+		const detail = [...reasons, ...skipped].join(", ") || "no accounts";
+		return { ok: false, reason: `no account available for tier ${pool.tier} on chain ${pool.chain ?? "none"} (${detail})` };
+	}
+
+	/**
+	 * A pooled worker call failed with a rate-limit, quota or auth error: skip
+	 * that account for {@link ACCOUNT_COOLDOWN_MS} and resolve the next one.
+	 * Writes nothing to disk; pi-multi-pass's files stay read-only.
+	 */
+	async rotateAccount(ctx: ResolveCtx, stage: MemoryStage, failedProvider: string): Promise<ResolveResult> {
+		this.accountFailedAt.set(failedProvider, Date.now());
+		const pool = this.stagePool(stage);
+		if (!pool) return { ok: false, reason: `${stage} has no account pool` };
+		const next = await this.resolvePooled(ctx, pool);
+		debugLog("resolve.account_rotated", {
+			stage,
+			from: failedProvider,
+			to: next.ok ? (next.model as { provider?: string }).provider : undefined,
+		});
+		return next;
+	}
+
+	/**
 	 * The effective primary model object for a stage, without auth: the first of
 	 * the stage key, `config.model` and the session model that Pi's registry knows.
 	 * Pass `notify` to warn about each configured model that is missing.
@@ -194,7 +260,7 @@ export class Runtime {
 	private selectPrimaryModel(ctx: ResolveCtx, stage: MemoryStage | undefined, notify: boolean): unknown {
 		const candidates: { label: string; target: ConfiguredModel }[] = [];
 		const override = stage ? stageOverride(this.config, stage) : undefined;
-		if (stage && override) candidates.push({ label: `${stage} model`, target: override });
+		if (stage && override && !isTierModel(override)) candidates.push({ label: `${stage} model`, target: override });
 		if (this.config.model) candidates.push({ label: "model", target: this.config.model });
 		for (const [index, { label, target }] of candidates.entries()) {
 			const found = ctx.modelRegistry.find(target.provider, target.id);

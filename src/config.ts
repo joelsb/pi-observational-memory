@@ -10,6 +10,21 @@ export interface ConfiguredModel {
 }
 
 /**
+ * A stage model chosen by capability tier instead of a fixed account: the
+ * stage rotates through pi-multi-pass's accounts (see `account-pool.ts`).
+ */
+export interface TierModelConfig {
+	tier: string;
+	thinking?: ModelThinkingLevel;
+}
+
+export type StageModelConfig = ConfiguredModel | TierModelConfig;
+
+export function isTierModel(value: StageModelConfig | undefined): value is TierModelConfig {
+	return value !== undefined && typeof (value as TierModelConfig).tier === "string";
+}
+
+/**
  * How `compactAfterTokens` is interpreted.
  *
  * - `"calibrated"` (default): use the static `compactAfterTokens` value directly.
@@ -82,9 +97,11 @@ export interface Config {
 	agentMaxTokens: number;
 	model?: ConfiguredModel;
 	/** Per-stage memory models. Each falls back to `model`, then the session model; see {@link stageModelConfig}. */
-	observerModel?: ConfiguredModel;
-	reflectorModel?: ConfiguredModel;
-	dropperModel?: ConfiguredModel;
+	observerModel?: StageModelConfig;
+	reflectorModel?: StageModelConfig;
+	dropperModel?: StageModelConfig;
+	/** pi-multi-pass chain a tier stage rotates through. Unset: the first enabled chain. */
+	chain?: string;
 	/**
 	 * Run memory workers (observer, reflector, dropper) only while the agent is
 	 * idle: launch them from `agent_settled` instead of `agent_start`/`turn_end`,
@@ -150,12 +167,12 @@ const STAGE_MODEL_KEY = {
 } as const satisfies Record<MemoryStage, keyof Config>;
 
 /** The configured model for one stage: its own key, else `model`. Undefined means the session model. */
-export function stageModelConfig(config: Config, stage: MemoryStage): ConfiguredModel | undefined {
+export function stageModelConfig(config: Config, stage: MemoryStage): StageModelConfig | undefined {
 	return config[STAGE_MODEL_KEY[stage]] ?? config.model;
 }
 
 /** The stage's own key, used to tell a stage override from the shared `model`. */
-export function stageOverride(config: Config, stage: MemoryStage): ConfiguredModel | undefined {
+export function stageOverride(config: Config, stage: MemoryStage): StageModelConfig | undefined {
 	return config[STAGE_MODEL_KEY[stage]];
 }
 
@@ -358,6 +375,17 @@ function normalizeModel(value: unknown): ConfiguredModel | undefined {
 	return model;
 }
 
+/** A stage key: `{provider, id}` as before, else `{tier}`. */
+function normalizeStageModel(value: unknown): StageModelConfig | undefined {
+	const model = normalizeModel(value);
+	if (model || !isRecord(value)) return model;
+	const tier = nonEmptyString(value.tier);
+	if (!tier) return undefined;
+	const tierModel: TierModelConfig = { tier };
+	if (isThinkingLevel(value.thinking)) tierModel.thinking = value.thinking;
+	return tierModel;
+}
+
 function normalizeSettingsConfig(value: Record<string, unknown>): Partial<Config> {
 	const normalized: Partial<Config> = {};
 	const numberKeys = [
@@ -392,11 +420,13 @@ function normalizeSettingsConfig(value: Record<string, unknown>): Partial<Config
 	const model = normalizeModel(value.model);
 	if (model) normalized.model = model;
 	for (const stage of MEMORY_STAGES) {
-		const stageModel = normalizeModel(value[STAGE_MODEL_KEY[stage]]);
+		const stageModel = normalizeStageModel(value[STAGE_MODEL_KEY[stage]]);
 		if (stageModel) normalized[STAGE_MODEL_KEY[stage]] = stageModel;
 	}
 	const fallbackModel = normalizeModel(value.fallbackModel);
 	if (fallbackModel) normalized.fallbackModel = fallbackModel;
+	const chain = nonEmptyString(value.chain);
+	if (chain) normalized.chain = chain;
 	return normalized;
 }
 

@@ -80,6 +80,9 @@ function observationPoolMetrics(observations, targetTokens) {
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+function isTierModel(value) {
+  return value !== void 0 && typeof value.tier === "string";
+}
 var DEFAULTS = {
   observeAfterTokens: 1e4,
   reflectAfterTokens: 2e4,
@@ -206,6 +209,15 @@ function normalizeModel(value) {
   if (isThinkingLevel(value.thinking)) model.thinking = value.thinking;
   return model;
 }
+function normalizeStageModel(value) {
+  const model = normalizeModel(value);
+  if (model || !isRecord(value)) return model;
+  const tier = nonEmptyString(value.tier);
+  if (!tier) return void 0;
+  const tierModel = { tier };
+  if (isThinkingLevel(value.thinking)) tierModel.thinking = value.thinking;
+  return tierModel;
+}
 function normalizeSettingsConfig(value) {
   const normalized = {};
   const numberKeys = [
@@ -240,11 +252,13 @@ function normalizeSettingsConfig(value) {
   const model = normalizeModel(value.model);
   if (model) normalized.model = model;
   for (const stage of MEMORY_STAGES) {
-    const stageModel = normalizeModel(value[STAGE_MODEL_KEY[stage]]);
+    const stageModel = normalizeStageModel(value[STAGE_MODEL_KEY[stage]]);
     if (stageModel) normalized[STAGE_MODEL_KEY[stage]] = stageModel;
   }
   const fallbackModel = normalizeModel(value.fallbackModel);
   if (fallbackModel) normalized.fallbackModel = fallbackModel;
+  const chain = nonEmptyString(value.chain);
+  if (chain) normalized.chain = chain;
   return normalized;
 }
 function readEnvConfig(env = process.env) {
@@ -1096,13 +1110,21 @@ function appendSuffixes(line, suffixes) {
   return rendered.length > 0 ? `${line} ${rendered.join(" ")}` : line;
 }
 var STAGE_LABELS = { observer: "Observer: ", reflector: "Reflector:", dropper: "Dropper:  " };
-function stageModelLines(config, sessionModel, modelRegistry) {
+function stageModelLines(config, sessionModel, modelRegistry, stagePool) {
   const find = modelRegistry?.find;
   const session = sessionModel;
   const sessionName = session?.provider && session?.id ? `${session.provider}/${session.id}` : "none";
   return MEMORY_STAGES.map((stage) => {
     const thinking = stageThinking(config, stage);
-    const target = stageModelConfig(config, stage);
+    const configured = stageModelConfig(config, stage);
+    if (isTierModel(configured)) {
+      const pool = stagePool?.(stage);
+      if (!pool) return `${STAGE_LABELS[stage]} tier ${configured.tier} (no multi-pass.json, using model or session model, thinking ${thinking})`;
+      const order = pool.candidates.map((candidate) => `${candidate.provider}/${candidate.id}`).join(" > ") || "no accounts";
+      const skipped = pool.skipped.length > 0 ? `; skipped ${pool.skipped.map((skip) => `${skip.provider} (${skip.reason})`).join(", ")}` : "";
+      return `${STAGE_LABELS[stage]} tier ${configured.tier} on chain ${pool.chain ?? "none"} (thinking ${thinking}): ${order}${skipped}`;
+    }
+    const target = configured;
     if (!target) return `${STAGE_LABELS[stage]} ${sessionName} (session model, thinking ${thinking})`;
     const missing = typeof find === "function" && !find.call(modelRegistry, target.provider, target.id);
     return `${STAGE_LABELS[stage]} ${target.provider}/${target.id} (${missing ? "not found in registry, " : ""}thinking ${thinking})`;
@@ -1159,7 +1181,12 @@ function registerStatusCommand(pi, runtime) {
         `Reflection pool:         ~${visibleReflectionTokens.toLocaleString()} tokens`,
         "",
         "\u2500\u2500 Models \u2500\u2500",
-        ...stageModelLines(runtime.config, ctx.model, ctx.modelRegistry)
+        ...stageModelLines(
+          runtime.config,
+          ctx.model,
+          ctx.modelRegistry,
+          typeof runtime.stagePool === "function" ? (stage) => runtime.stagePool(stage) : void 0
+        )
       ];
       if (runtime.consolidationInFlight || runtime.compactInFlight || runtime.compactHookInFlight) {
         lines.push("", "\u2500\u2500 In flight \u2500\u2500");
@@ -2828,6 +2855,123 @@ Crystallize any missing durable facts or patterns into new reflections. If nothi
   return acceptedReflections.length > 0 ? acceptedReflections : void 0;
 }
 
+// src/account-pool.ts
+import { readFileSync as readFileSync2 } from "node:fs";
+import { join as join3 } from "node:path";
+var MULTI_PASS_DEFAULT_COOLDOWN_MS = 5 * 60 * 1e3;
+var ACCOUNT_COOLDOWN_MS = 60 * 60 * 1e3;
+function isRecord2(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function strings(value) {
+  return Array.isArray(value) ? value.filter((item) => typeof item === "string" && item.length > 0) : [];
+}
+function readJson(path) {
+  try {
+    return JSON.parse(readFileSync2(path, "utf-8"));
+  } catch {
+    return void 0;
+  }
+}
+function readMultiPass(agentDir) {
+  const raw = readJson(join3(agentDir, "multi-pass.json"));
+  if (!isRecord2(raw)) return void 0;
+  const pools = [];
+  for (const pool of Array.isArray(raw.pools) ? raw.pools : []) {
+    if (!isRecord2(pool) || typeof pool.name !== "string" || typeof pool.baseProvider !== "string") continue;
+    pools.push({
+      name: pool.name,
+      baseProvider: pool.baseProvider,
+      members: strings(pool.members),
+      enabled: pool.enabled !== false,
+      ...typeof pool.cooldownMs === "number" && pool.cooldownMs >= 0 ? { cooldownMs: pool.cooldownMs } : {}
+    });
+  }
+  const chains = [];
+  for (const chain of Array.isArray(raw.chains) ? raw.chains : []) {
+    if (!isRecord2(chain) || typeof chain.name !== "string") continue;
+    const entries = (Array.isArray(chain.entries) ? chain.entries : []).filter((entry) => isRecord2(entry) && typeof entry.pool === "string").map((entry) => ({ pool: entry.pool, enabled: entry.enabled !== false }));
+    chains.push({ name: chain.name, enabled: chain.enabled !== false, entries });
+  }
+  const tiers = [];
+  for (const tier of Array.isArray(raw.tiers) ? raw.tiers : []) {
+    if (!isRecord2(tier) || typeof tier.name !== "string" || !isRecord2(tier.models)) continue;
+    const models = {};
+    for (const [provider, id] of Object.entries(tier.models)) if (typeof id === "string" && id) models[provider] = id;
+    tiers.push({ name: tier.name, models });
+  }
+  return { pools, chains, tiers, disabledProviders: strings(raw.disabledProviders) };
+}
+function readExhaustedLedger(agentDir) {
+  const raw = readJson(join3(agentDir, "multi-pass-exhausted.json"));
+  const data = {};
+  if (!isRecord2(raw)) return data;
+  for (const [provider, at] of Object.entries(raw)) if (typeof at === "number" && Number.isFinite(at)) data[provider] = at;
+  return data;
+}
+function poolCandidates(args) {
+  const { multiPass, tier, now } = args;
+  const chain = args.chain ? multiPass.chains.find((candidate) => candidate.name === args.chain && candidate.enabled) : multiPass.chains.find((candidate) => candidate.enabled);
+  const result = { tier, chain: chain?.name, candidates: [], skipped: [] };
+  const models = multiPass.tiers.find((candidate) => candidate.name === tier)?.models;
+  if (!chain || !models) return result;
+  const seen = /* @__PURE__ */ new Set();
+  for (const entry of chain.entries) {
+    if (!entry.enabled) continue;
+    const pool = multiPass.pools.find((candidate) => candidate.name === entry.pool && candidate.enabled);
+    const id = pool ? models[pool.baseProvider] : void 0;
+    if (!pool || !id) continue;
+    const poolCooldown = pool.cooldownMs ?? MULTI_PASS_DEFAULT_COOLDOWN_MS;
+    for (const provider of pool.members) {
+      if (seen.has(provider)) continue;
+      seen.add(provider);
+      if (multiPass.disabledProviders.includes(provider)) {
+        result.skipped.push({ provider, reason: "disabled" });
+        continue;
+      }
+      const exhaustedAt = args.ledger?.[provider];
+      if (exhaustedAt !== void 0 && now - exhaustedAt < poolCooldown) {
+        result.skipped.push({ provider, reason: "exhausted" });
+        continue;
+      }
+      const failedAt = args.failedAt?.get(provider);
+      if (failedAt !== void 0 && now - failedAt < ACCOUNT_COOLDOWN_MS) {
+        result.skipped.push({ provider, reason: "cooling down" });
+        continue;
+      }
+      result.candidates.push({ provider, id, pool: pool.name });
+    }
+  }
+  return result;
+}
+var RATE_LIMIT_PATTERNS = [
+  /usage.?limit/i,
+  /rate.?limit/i,
+  /spend.?limit/i,
+  /limit.*reached/i,
+  /too many requests/i,
+  /overloaded/i,
+  /capacity/i,
+  /\b429\b/,
+  /quota/i,
+  /out of (extra )?usage/i,
+  /credit balance is too low/i,
+  /insufficient[_ ]credit/i
+];
+var AUTH_PATTERNS = [
+  /\b401\b/,
+  /authentication[_ ]error/i,
+  /authentication failed/i,
+  /unauthori[sz]ed/i,
+  /invalid.{0,12}api.?key/i,
+  /no API key/i,
+  /OAuth/,
+  /refresh token/i
+];
+function isRotatableError(message) {
+  return RATE_LIMIT_PATTERNS.some((pattern) => pattern.test(message)) || AUTH_PATTERNS.some((pattern) => pattern.test(message));
+}
+
 // src/hooks/consolidation-trigger.ts
 function sourceEntriesAfter(entries, index) {
   return entries.slice(index + 1).filter(isSourceEntry);
@@ -2889,7 +3033,13 @@ function workerThinkingLevel2(runtime, stage, resolved) {
   return workerThinkingLevel(runtime.config, stage, resolved.fallbackUsed);
 }
 function observerChunkContextWindow(runtime, ctx, resolved) {
-  const primary = resolved.model?.contextWindow;
+  let primary = resolved.model?.contextWindow;
+  if (resolved.pooled === true && typeof runtime.stagePool === "function") {
+    for (const candidate of runtime.stagePool("observer")?.candidates ?? []) {
+      const window = ctx.modelRegistry.find?.(candidate.provider, candidate.id)?.contextWindow;
+      if (typeof window === "number" && window > 0 && !(typeof primary === "number" && primary > 0 && primary <= window)) primary = window;
+    }
+  }
   const fallback = runtime.config.fallbackModel;
   if (!fallback) return primary;
   const fallbackModel = ctx.modelRegistry.find?.(fallback.provider, fallback.id);
@@ -2901,7 +3051,8 @@ function observerChunkContextWindow(runtime, ctx, resolved) {
   return Math.min(usablePrimary, usableFallback);
 }
 function workerRecord(runtime, stage, run) {
-  return workerRunRecord(stage, run.worker.model, workerThinkingLevel2(runtime, stage, run.worker), run.usage);
+  const record = workerRunRecord(stage, run.worker.model, workerThinkingLevel2(runtime, stage, run.worker), run.usage);
+  return run.rotations === void 0 ? record : { ...record, rotations: run.rotations };
 }
 function makeModelResolver(runtime, ctx) {
   const cached = /* @__PURE__ */ new Map();
@@ -2958,19 +3109,59 @@ function makeModelResolver(runtime, ctx) {
     });
     return resolved;
   };
-  return { resolve, resolveFallback };
+  const rotate = async (stage, failedProvider) => {
+    if (typeof runtime.rotateAccount !== "function") return void 0;
+    const result = await runtime.rotateAccount({
+      model: ctx.model,
+      modelRegistry: ctx.modelRegistry,
+      hasUI: ctx.hasUI,
+      ui: ctx.ui
+    }, stage, failedProvider);
+    if (!result.ok) {
+      debugLog(`${stage}.rotation_exhausted`, { reason: result.reason });
+      return void 0;
+    }
+    cached.set(stage, result);
+    return workerHeadersFor(ctx, result);
+  };
+  return { resolve, resolveFallback, rotate };
 }
+var MAX_ROTATIONS = 16;
 async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal) {
+  let rotations = 0;
   const attempt = async (worker) => {
     const usage = createUsageAccumulator();
     const value = await work(worker, usage.add);
-    return { value, worker, usage: usage.total() };
+    const run = { value, worker, usage: usage.total() };
+    if (resolved.pooled === true) run.rotations = rotations;
+    return run;
   };
+  let current = resolved;
   try {
-    return await attempt(resolved);
+    for (; ; ) {
+      try {
+        return await attempt(current);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (signal?.aborted || current.pooled !== true || !isRotatableError(message) || rotations >= MAX_ROTATIONS) throw error;
+        const failedProvider = current.model?.provider ?? "unknown";
+        const next = await resolver.rotate(stage, failedProvider);
+        if (!next) throw error;
+        rotations += 1;
+        const nextProvider = next.model?.provider;
+        debugLog(`${stage}.account_rotated`, { from: failedProvider, to: nextProvider, rotations });
+        if (ctx.hasUI && ctx.ui) {
+          ctx.ui.notify(
+            `Observational memory: ${stage} account ${failedProvider} unavailable; rotating to ${nextProvider}`,
+            "warning"
+          );
+        }
+        current = next;
+      }
+    }
   } catch (primaryError) {
     if (signal?.aborted) throw primaryError;
-    if (resolved.fallbackUsed === true) throw primaryError;
+    if (current.fallbackUsed === true) throw primaryError;
     const fallback = await resolver.resolveFallback(stage);
     if (!fallback) throw primaryError;
     const message = primaryError instanceof Error ? primaryError.message : String(primaryError);
@@ -3355,6 +3546,7 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
 }
 
 // src/runtime.ts
+import { getAgentDir as getAgentDir3 } from "@earendil-works/pi-coding-agent";
 function hasUsableAuth(auth) {
   if (typeof auth.apiKey === "string" && auth.apiKey.length > 0) return true;
   return countUsableHeaders(auth.headers) > 0;
@@ -3398,6 +3590,10 @@ var Runtime = class {
   lastObserverError;
   lastReflectorError;
   lastDropperError;
+  /** provider -> epoch ms a worker call last failed on it with a rotatable error (see `rotateAccount`). */
+  accountFailedAt = /* @__PURE__ */ new Map();
+  /** Agent dir holding multi-pass.json; overridable for tests. */
+  agentDir;
   /** provider -> epoch ms of the last availability re-check (see `recheckProviderCredential`). */
   availabilityRecheckedAt = /* @__PURE__ */ new Map();
   /** Deliberate-empty backoff (#23): skip observer re-fires over the same span until enough new tokens arrive. */
@@ -3418,7 +3614,8 @@ var Runtime = class {
    * configured-but-broken fallback both reasons are reported.
    */
   async resolveModel(ctx, stage) {
-    const primary = await this.resolvePrimaryModel(ctx, stage);
+    const pool = stage ? this.stagePool(stage) : void 0;
+    const primary = pool ? await this.resolvePooled(ctx, pool) : await this.resolvePrimaryModel(ctx, stage);
     if (primary.ok) return primary;
     const fallback = await this.resolveFallbackModel(ctx, stage);
     if (!fallback.ok) {
@@ -3437,6 +3634,60 @@ var Runtime = class {
     return { ...fallback, fallbackUsed: true, primaryFailure: primary.reason };
   }
   /**
+   * The stage's account pool when its config is a tier (`{tier}`) and
+   * pi-multi-pass's multi-pass.json exists; undefined means the stage resolves
+   * exactly as before. Re-read on every call so ledger and config edits apply.
+   */
+  stagePool(stage, now = Date.now()) {
+    const override = stageOverride(this.config, stage);
+    if (!isTierModel(override)) return void 0;
+    const agentDir = this.agentDir ?? getAgentDir3();
+    const multiPass = readMultiPass(agentDir);
+    if (!multiPass) return void 0;
+    return poolCandidates({
+      multiPass,
+      tier: override.tier,
+      chain: this.config.chain,
+      ledger: readExhaustedLedger(agentDir),
+      failedAt: this.accountFailedAt,
+      now
+    });
+  }
+  /** The first pool account that is in Pi's registry and has usable auth. */
+  async resolvePooled(ctx, pool) {
+    const reasons = [];
+    for (const candidate of pool.candidates) {
+      const model = ctx.modelRegistry.find(candidate.provider, candidate.id);
+      if (!model) {
+        reasons.push(`${candidate.provider}/${candidate.id} not found`);
+        continue;
+      }
+      const result = await this.resolveCandidate(ctx, model);
+      if (result.ok) return { ...result, pooled: true };
+      reasons.push(result.reason);
+    }
+    const skipped = pool.skipped.map((skip) => `${skip.provider} ${skip.reason}`);
+    const detail = [...reasons, ...skipped].join(", ") || "no accounts";
+    return { ok: false, reason: `no account available for tier ${pool.tier} on chain ${pool.chain ?? "none"} (${detail})` };
+  }
+  /**
+   * A pooled worker call failed with a rate-limit, quota or auth error: skip
+   * that account for {@link ACCOUNT_COOLDOWN_MS} and resolve the next one.
+   * Writes nothing to disk; pi-multi-pass's files stay read-only.
+   */
+  async rotateAccount(ctx, stage, failedProvider) {
+    this.accountFailedAt.set(failedProvider, Date.now());
+    const pool = this.stagePool(stage);
+    if (!pool) return { ok: false, reason: `${stage} has no account pool` };
+    const next = await this.resolvePooled(ctx, pool);
+    debugLog("resolve.account_rotated", {
+      stage,
+      from: failedProvider,
+      to: next.ok ? next.model.provider : void 0
+    });
+    return next;
+  }
+  /**
    * The effective primary model object for a stage, without auth: the first of
    * the stage key, `config.model` and the session model that Pi's registry knows.
    * Pass `notify` to warn about each configured model that is missing.
@@ -3444,7 +3695,7 @@ var Runtime = class {
   selectPrimaryModel(ctx, stage, notify) {
     const candidates = [];
     const override = stage ? stageOverride(this.config, stage) : void 0;
-    if (stage && override) candidates.push({ label: `${stage} model`, target: override });
+    if (stage && override && !isTierModel(override)) candidates.push({ label: `${stage} model`, target: override });
     if (this.config.model) candidates.push({ label: "model", target: this.config.model });
     for (const [index, { label, target }] of candidates.entries()) {
       const found = ctx.modelRegistry.find(target.provider, target.id);

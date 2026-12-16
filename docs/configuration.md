@@ -76,6 +76,8 @@ You can omit everything. Defaults work for ordinary sessions, and if `model` is 
 | `reflectorModel` | object | unset; falls back to `model`, then the session model | Optional model for the reflector only. Same shape as `model`. |
 | `dropperModel` | object | unset; falls back to `model`, then the session model | Optional model for the dropper only. Same shape as `model`. |
 | `<stage>Model.thinking` | enum | unset; falls back to `model.thinking`, then `low` | Thinking level for that stage. |
+| `<stage>Model.tier` | string | unset | Instead of `provider`/`id`: a pi-multi-pass tier name. The stage rotates through pi-multi-pass's accounts; see [Account rotation](#account-rotation-with-pi-multi-pass). |
+| `chain` | string | first enabled chain in `multi-pass.json` | pi-multi-pass chain that tier stages rotate through. |
 | `compactionSummaryMaxTokens` | positive integer | derived | Estimated token budget for the memory summary the compaction hook renders. Unset: one eighth of the session model's context window, or `8000` when unknown. Observations get at least half (newest first); reflections take the rest. |
 | `compactionCatchUpMaxChunks` | non-negative integer | `2` | Observer chunks the compaction hook may run synchronously to cover source entries the background observer has not reached before Pi's cut. `0` disables. |
 | `workerMemoryMaxTokens` | positive integer | derived | Estimated token budget for the prior memory each observer, reflector, and dropper request carries. Unset: a quarter of the memory model's context window, or `16000` when unknown. |
@@ -225,6 +227,37 @@ Give each memory stage its own model and thinking level:
 Each key has the shape of `model` and is validated the same way. Resolution per stage: the stage key, then `model`, then the session model; a configured model missing from Pi's registry is skipped with a warning. Thinking per stage: the stage key's `thinking`, then `model.thinking`, then `low`. `fallbackModel` works the same for every stage. The derived `observerChunkMaxTokens` and `workerMemoryMaxTokens` use the context window of the model of the stage that runs. `/om:status` shows the model and thinking level each stage resolves to.
 
 Every ledger entry a worker writes (`om.observations.recorded`, `om.reflections.recorded`, `om.observations.dropped`) carries `worker: { stage, provider, model, thinking, usage }`, with `usage` (`input`, `output`, `cacheRead`, `cacheWrite`, `totalTokens`, `cost`) summed over the run's turns from what the provider reported. `bin/om-usage --days N` totals runs, tokens and cost per stage and model.
+
+### Account rotation with pi-multi-pass
+
+A stage key may name a capability tier instead of one account:
+
+```json
+{
+  "observational-memory": {
+    "observerModel": { "tier": "sonnet", "thinking": "high" },
+    "reflectorModel": { "tier": "sonnet", "thinking": "medium" },
+    "dropperModel": { "tier": "sonnet", "thinking": "low" }
+  }
+}
+```
+
+The stage then reads pi-multi-pass's `~/.pi/agent/multi-pass.json` (read-only) and builds its candidate list: each enabled entry of `chain` (default: the first enabled chain) in order, that pool's members in order, with the model `tiers[tier].models[pool.baseProvider]`.
+Skipped: members in `disabledProviders`, members pi-multi-pass's `multi-pass-exhausted.json` marks exhausted within that pool's `cooldownMs` (default 5 minutes, as pi-multi-pass reads it), and accounts a worker call failed on in this pi process within the last hour.
+Resolution takes the first candidate that is in Pi's registry and has usable auth.
+
+When a worker call fails with a rate-limit, quota, spend-limit, credit or authentication error, the stage marks that account failed for one hour and retries the same call on the next candidate.
+Other errors (a 400 validation error, a network failure) do not rotate.
+After the last candidate, `fallbackModel` is tried as before.
+The observer chunk is sized for the smallest context window among the candidates, so a rotation to another provider never receives an over-sized prompt.
+Nothing is written to pi-multi-pass's files.
+
+`worker.provider` on the ledger entry is the account that served the call, and `worker.rotations` counts the accounts skipped during that run.
+`/om:status` prints the candidate order per tier stage and why each skipped account was skipped.
+
+Without `multi-pass.json`, a tier stage key is ignored and the stage resolves through `model`, then the session model.
+A `{provider, id}` stage key keeps its exact previous behaviour.
+The compaction-time catch-up observer resolves through the same pool but does not rotate mid-call.
 
 ## `compactionSummaryMaxTokens`
 
