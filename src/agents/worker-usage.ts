@@ -1,3 +1,30 @@
+import { classifyWorkerError } from "../account-pool.js";
+import type { WorkerFailureRecord } from "../session-ledger/types.js";
+
+const FAILURE_MESSAGE_MAX_CHARS = 200;
+
+/** The `om.worker.failed` data for one failed attempt: model, error class and a truncated error message only. */
+export function workerFailureRecord(
+	stage: WorkerFailureRecord["stage"],
+	model: unknown,
+	thinking: string,
+	error: unknown,
+	next: { rotatedTo?: string; fallbackUsed?: true } = {},
+): WorkerFailureRecord {
+	const { provider, id } = (model ?? {}) as { provider?: unknown; id?: unknown };
+	const message = error instanceof Error ? error.message : String(error);
+	return {
+		stage,
+		...(typeof provider === "string" ? { provider } : {}),
+		...(typeof id === "string" ? { model: id } : {}),
+		thinking,
+		errorClass: classifyWorkerError(message),
+		message: message.slice(0, FAILURE_MESSAGE_MAX_CHARS),
+		...(next.rotatedTo !== undefined ? { rotatedTo: next.rotatedTo } : {}),
+		...(next.fallbackUsed ? { fallbackUsed: true as const } : {}),
+	};
+}
+
 /**
  * Token usage of one memory-worker run, summed over all of its assistant turns.
  * A field is present only when at least one turn reported it: never invented.

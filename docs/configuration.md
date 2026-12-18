@@ -226,7 +226,9 @@ Give each memory stage its own model and thinking level:
 
 Each key has the shape of `model` and is validated the same way. Resolution per stage: the stage key, then `model`, then the session model; a configured model missing from Pi's registry is skipped with a warning. Thinking per stage: the stage key's `thinking`, then `model.thinking`, then `low`. `fallbackModel` works the same for every stage. The derived `observerChunkMaxTokens` and `workerMemoryMaxTokens` use the context window of the model of the stage that runs. `/om:status` shows the model and thinking level each stage resolves to.
 
-Every ledger entry a worker writes (`om.observations.recorded`, `om.reflections.recorded`, `om.observations.dropped`) carries `worker: { stage, provider, model, thinking, usage }`, with `usage` (`input`, `output`, `cacheRead`, `cacheWrite`, `totalTokens`, `cost`) summed over the run's turns from what the provider reported. `bin/om-usage --days N` totals runs, tokens and cost per stage and model.
+Every ledger entry a worker writes (`om.observations.recorded`, `om.reflections.recorded`, `om.observations.dropped`) carries `worker: { stage, provider, model, thinking, usage }`, with `usage` (`input`, `output`, `cacheRead`, `cacheWrite`, `totalTokens`, `cost`) summed over the run's turns from what the provider reported.
+Every failed worker attempt, including one the run then rotated past or retried on `fallbackModel`, appends an `om.worker.failed` entry with `{ stage, provider, model, thinking, errorClass, message }` plus `rotatedTo` (the account tried next) or `fallbackUsed: true` (the fallback was tried next); `errorClass` is `429` (rate limit, quota, spend or credit), `auth`, `timeout` or `other`, and `message` is the error cut to 200 characters, never prompt or session text.
+`bin/om-usage --days N` totals runs, tokens and cost per stage and model and counts failed attempts per stage, provider and error class, counting only entries whose own timestamp is inside the window; `--by-day` adds runs and cost per UTC day, stage and model.
 
 ### Account rotation with pi-multi-pass
 

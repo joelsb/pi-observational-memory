@@ -4,7 +4,7 @@ import { observationPoolMetrics } from "../agents/dropper/pool.js";
 import { ObserverStreamError, runObserver } from "../agents/observer/agent.js";
 import { runReflector } from "../agents/reflector/agent.js";
 import { isRotatableError } from "../account-pool.js";
-import { createUsageAccumulator, type UsageSink, type WorkerUsage, workerRunRecord } from "../agents/worker-usage.js";
+import { createUsageAccumulator, type UsageSink, type WorkerUsage, workerFailureRecord, workerRunRecord } from "../agents/worker-usage.js";
 import { debugLog, withDebugLogContext } from "../debug-log.js";
 import { resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens, workerThinkingLevel as configWorkerThinkingLevel } from "../config.js";
 import type { ConsolidationPhase, ResolveCtx, ResolveResult, Runtime } from "../runtime.js";
@@ -13,6 +13,7 @@ import {
 	OM_OBSERVATIONS_DROPPED,
 	OM_OBSERVATIONS_RECORDED,
 	OM_REFLECTIONS_RECORDED,
+	OM_WORKER_FAILED,
 	buildObservationsDroppedData,
 	buildObservationsRecordedData,
 	boundWorkerMemory,
@@ -200,6 +201,16 @@ function workerRecord(runtime: Runtime, stage: ConsolidationPhase, run: StageRun
 	return run.rotations === undefined ? record : { ...record, rotations: run.rotations };
 }
 
+/** Records one failed worker attempt; `next` says how the run continued after it, when it did. */
+type FailureSink = (worker: ResolvedModel, error: unknown, next?: { rotatedTo?: string; fallbackUsed?: true }) => void;
+
+/** Persist each failed attempt as `om.worker.failed`: pi does not write `ui.notify` warnings to the session file. */
+function workerFailureSink(pi: ExtensionAPI, runtime: Runtime, stage: ConsolidationPhase): FailureSink {
+	return (worker, error, next) => {
+		appendEntry(pi, OM_WORKER_FAILED, workerFailureRecord(stage, worker.model, workerThinkingLevel(runtime, stage, worker), error, next));
+	};
+}
+
 type ModelResolver = {
 	resolve: (stage: ConsolidationPhase) => Promise<ResolvedModel | undefined>;
 	/** Resolve the configured fallback, caching it for the rest of the pass. */
@@ -305,7 +316,8 @@ async function runStageWithFallback<T>(
 	resolved: ResolvedModel,
 	resolver: ModelResolver,
 	work: (model: ResolvedModel, onUsage: UsageSink) => Promise<T>,
-	signal?: AbortSignal,
+	signal: AbortSignal | undefined,
+	onFailure: FailureSink,
 ): Promise<StageRun<T>> {
 	let rotations = 0;
 	const attempt = async (worker: ResolvedModel): Promise<StageRun<T>> => {
@@ -330,6 +342,7 @@ async function runStageWithFallback<T>(
 				if (!next) throw error;
 				rotations += 1;
 				const nextProvider = (next.model as { provider?: string })?.provider;
+				onFailure(current, error, nextProvider === undefined ? {} : { rotatedTo: nextProvider });
 				debugLog(`${stage}.account_rotated`, { from: failedProvider, to: nextProvider, rotations });
 				if (ctx.hasUI && ctx.ui) {
 					ctx.ui.notify(
@@ -344,9 +357,12 @@ async function runStageWithFallback<T>(
 		// An aborted run (consolidateWhenIdle yielding to the session) is not a
 		// model failure: retrying with the fallback would defeat the abort.
 		if (signal?.aborted) throw primaryError;
-		if (current.fallbackUsed === true) throw primaryError;
-		const fallback = await resolver.resolveFallback(stage);
-		if (!fallback) throw primaryError;
+		const fallback = current.fallbackUsed === true ? undefined : await resolver.resolveFallback(stage);
+		if (!fallback) {
+			onFailure(current, primaryError);
+			throw primaryError;
+		}
+		onFailure(current, primaryError, { fallbackUsed: true });
 		const message = primaryError instanceof Error ? primaryError.message : String(primaryError);
 		debugLog(`${stage}.fallback_retry`, {
 			primaryError: message,
@@ -359,7 +375,12 @@ async function runStageWithFallback<T>(
 				"warning",
 			);
 		}
-		return await attempt(fallback);
+		try {
+			return await attempt(fallback);
+		} catch (fallbackError) {
+			if (!signal?.aborted) onFailure(fallback, fallbackError);
+			throw fallbackError;
+		}
 	}
 }
 
@@ -608,7 +629,7 @@ async function runObserverStage(
 			thinkingLevel: workerThinkingLevel(runtime, "observer", worker),
 			modelRegistry: ctx.modelRegistry,
 			onUsage,
-		}), consolidationSignal(runtime));
+		}), consolidationSignal(runtime), workerFailureSink(pi, runtime, "observer"));
 	} catch (error) {
 		if (wasAborted(runtime)) {
 			debugLog("observer.aborted", { coversUpToId });
@@ -701,7 +722,7 @@ async function runReflectorStage(
 			modelRegistry: ctx.modelRegistry,
 			onUsage,
 		});
-	}, consolidationSignal(runtime));
+	}, consolidationSignal(runtime), workerFailureSink(pi, runtime, "reflector"));
 	if (wasAborted(runtime)) {
 		debugLog("reflector.aborted", {});
 		return { outcome: "abort", sameRunReflections: [] };
@@ -797,7 +818,7 @@ async function runDropperStage(
 			modelRegistry: ctx.modelRegistry,
 			onUsage,
 		});
-	}, consolidationSignal(runtime));
+	}, consolidationSignal(runtime), workerFailureSink(pi, runtime, "dropper"));
 	if (wasAborted(runtime)) {
 		debugLog("dropper.aborted", {});
 		return "abort";

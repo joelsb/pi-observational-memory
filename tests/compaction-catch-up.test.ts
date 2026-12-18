@@ -187,7 +187,7 @@ describe("compaction hook synchronous catch-up", () => {
 
 		const result = await run("u2") as any;
 
-		expect(pi.appendEntry).not.toHaveBeenCalled();
+		expect(pi.appendEntry.mock.calls.map(([type]) => type)).toEqual(["om.worker.failed"]);
 		expect(result.compaction.firstKeptEntryId).toBe("a1");
 		expect(ctx.ui.notify).toHaveBeenCalledWith("Observational memory: catch-up observer failed: Connection error.", "warning");
 	});
@@ -257,6 +257,17 @@ describe("compaction hook synchronous catch-up", () => {
 		expect(mockAgents.runObserver).not.toHaveBeenCalled();
 		expect(pi.appendEntry).not.toHaveBeenCalled();
 		expect(result.compaction.firstKeptEntryId).toBe("a1");
+	});
+
+	it("records a failed catch-up observer attempt as om.worker.failed", async () => {
+		mockAgents.runObserver.mockRejectedValueOnce(new Error("request timed out after 60000ms"));
+		const { run, pi } = setup({ entries: laggingBranch() });
+
+		await run("u2");
+
+		expect(pi.appendEntry.mock.calls).toEqual([
+			["om.worker.failed", { stage: "observer", provider: "gtr7", model: "memory", thinking: "off", errorClass: "timeout", message: "request timed out after 60000ms" }],
+		]);
 	});
 });
 

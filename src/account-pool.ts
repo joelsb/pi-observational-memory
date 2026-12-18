@@ -205,3 +205,15 @@ const AUTH_PATTERNS = [
 export function isRotatableError(message: string): boolean {
 	return RATE_LIMIT_PATTERNS.some((pattern) => pattern.test(message)) || AUTH_PATTERNS.some((pattern) => pattern.test(message));
 }
+
+const TIMEOUT_PATTERNS = [/timed?.?out/i, /ETIMEDOUT/, /deadline exceeded/i];
+
+/** Error class recorded on `om.worker.failed`: "429" covers every rate-limit, quota and credit pattern above. */
+export type WorkerErrorClass = "429" | "auth" | "timeout" | "other";
+
+export function classifyWorkerError(message: string): WorkerErrorClass {
+	if (RATE_LIMIT_PATTERNS.some((pattern) => pattern.test(message))) return "429";
+	if (AUTH_PATTERNS.some((pattern) => pattern.test(message))) return "auth";
+	if (TIMEOUT_PATTERNS.some((pattern) => pattern.test(message))) return "timeout";
+	return "other";
+}

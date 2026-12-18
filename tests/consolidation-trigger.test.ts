@@ -572,7 +572,7 @@ describe("V3 consolidation trigger", () => {
 			"warning",
 		);
 		expect(ctx.ui.notify).not.toHaveBeenCalledWith(expect.stringContaining("no observations"), expect.anything());
-		expect(pi.appendEntry).not.toHaveBeenCalled();
+		expect(pi.appendEntry.mock.calls.map(([type]) => type)).toEqual(["om.worker.failed"]);
 		expect(runtime.observerEmptyBackoff).toBeUndefined();
 		expect(mockAgents.runReflector).not.toHaveBeenCalled();
 	});
@@ -894,7 +894,9 @@ describe("V3 consolidation trigger", () => {
 		await reflectorFailure.runLaunchedWork();
 		expect(reflectorFailure.runtime.lastReflectorError).toBe("reflect failed");
 		expect(mockAgents.runDropper).not.toHaveBeenCalled();
-		expect(reflectorFailure.pi.appendEntry).not.toHaveBeenCalled();
+		expect(reflectorFailure.pi.appendEntry.mock.calls).toEqual([
+			["om.worker.failed", { stage: "reflector", thinking: "minimal", errorClass: "other", message: "reflect failed" }],
+		]);
 
 		mockAgents.runReflector.mockReset();
 		const newRef = reflection("ffffffffffff", ["aaaaaaaaaaaa"]);
@@ -905,7 +907,8 @@ describe("V3 consolidation trigger", () => {
 		dropperFailure.fire();
 		await dropperFailure.runLaunchedWork();
 		expect(dropperFailure.runtime.lastDropperError).toBe("drop failed");
-		expect(dropperFailure.pi.appendEntry).toHaveBeenCalledTimes(1);
+		expect(dropperFailure.pi.appendEntry).toHaveBeenCalledTimes(2);
+		expect(dropperFailure.pi.appendEntry).toHaveBeenCalledWith("om.worker.failed", { stage: "dropper", thinking: "minimal", errorClass: "other", message: "drop failed" });
 		expect(dropperFailure.pi.appendEntry).toHaveBeenCalledWith(OM_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-1", worker: expect.any(Object) });
 	});
 
@@ -1006,7 +1009,11 @@ describe("V3 consolidation trigger", () => {
 
 			expect(mockAgents.runObserver).toHaveBeenCalledTimes(2);
 			expect(runtime.lastObserverError).toContain("fallback down");
-			expect(pi.appendEntry).not.toHaveBeenCalled();
+			expect(pi.appendEntry.mock.calls).toEqual([
+				["om.worker.failed", expect.objectContaining({ stage: "observer", fallbackUsed: true, message: expect.stringContaining("primary down") })],
+				["om.worker.failed", expect.objectContaining({ stage: "observer", provider: "opencode-go", model: "deepseek-v4.1-flash", message: expect.stringContaining("fallback down") })],
+			]);
+			expect(pi.appendEntry.mock.calls[1][1]).not.toHaveProperty("fallbackUsed");
 		});
 
 		it("retries the reflector once with the fallback model", async () => {
@@ -1055,6 +1062,7 @@ describe("V3 consolidation trigger", () => {
 			expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("dropper failed (primary down); retrying with fallback model"), "warning");
 			expect(pi.appendEntry.mock.calls).toEqual([
 				[OM_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-1", worker: expect.any(Object) }],
+				["om.worker.failed", { stage: "dropper", thinking: "minimal", errorClass: "other", message: "primary down", fallbackUsed: true }],
 				[OM_OBSERVATIONS_DROPPED, { observationIds: ["aaaaaaaaaaaa"], coversUpToId: "raw-1", worker: expect.any(Object) }],
 			]);
 		});
@@ -1134,6 +1142,56 @@ describe("V3 consolidation trigger", () => {
 			await runLaunchedWork();
 
 			expect(mockAgents.runObserver).toHaveBeenNthCalledWith(1, expect.objectContaining({ allowedSourceEntryIds: ["raw-1"] }));
+		});
+	});
+
+	describe("worker failure entries", () => {
+		const failed = (pi: { appendEntry: { mock: { calls: any[][] } } }) =>
+			pi.appendEntry.mock.calls.filter(([type]) => type === "om.worker.failed").map(([, data]) => data);
+
+		it("appends om.worker.failed with stage, model, thinking, error class and truncated message", async () => {
+			mockAgents.runObserver.mockRejectedValueOnce(new ObserverStreamError("error", `429 rate_limit_error: too many requests ${"x".repeat(400)}`));
+			const { fire, runLaunchedWork, pi, runtime } = setup({ entries: [textCustomMessage("raw-1", "aaaaaaaa")], reflectAfterTokens: 999 });
+			runtime.resolveModel.mockResolvedValueOnce({ ok: true, model: { provider: "anthropic-2", id: "claude-sonnet-5-5" }, apiKey: "key" } as any);
+
+			fire();
+			await runLaunchedWork();
+
+			const records = failed(pi);
+			expect(records).toHaveLength(1);
+			expect(records[0]).toEqual({
+				stage: "observer",
+				provider: "anthropic-2",
+				model: "claude-sonnet-5-5",
+				thinking: "minimal",
+				errorClass: "429",
+				message: expect.stringMatching(/^observer stream ended with stopReason "error": 429 rate_limit_error/),
+			});
+			expect(records[0].message.length).toBe(200);
+		});
+
+		it("records each pooled attempt that rotates to another account", async () => {
+			const obs = observation("cccccccccccc", { sourceEntryIds: ["raw-1"], tokenCount: 4 });
+			mockAgents.runObserver
+				.mockRejectedValueOnce(new Error("401 authentication_error: invalid x-api-key"))
+				.mockResolvedValueOnce([obs]);
+			const { fire, runLaunchedWork, pi, runtime } = setup({ entries: [textCustomMessage("raw-1", "aaaaaaaa")], reflectAfterTokens: 999 });
+			runtime.resolveModel.mockResolvedValueOnce({ ok: true, model: { provider: "anthropic-2", id: "claude-sonnet-5-5" }, apiKey: "k2", pooled: true } as any);
+			(runtime as any).rotateAccount = vi.fn(async () => ({ ok: true, model: { provider: "anthropic-3", id: "claude-sonnet-5-5" }, apiKey: "k3", pooled: true }));
+
+			fire();
+			await runLaunchedWork();
+
+			expect(failed(pi)).toEqual([{
+				stage: "observer",
+				provider: "anthropic-2",
+				model: "claude-sonnet-5-5",
+				thinking: "minimal",
+				errorClass: "auth",
+				message: "401 authentication_error: invalid x-api-key",
+				rotatedTo: "anthropic-3",
+			}]);
+			expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, expect.objectContaining({ observations: [obs] }));
 		});
 	});
 });

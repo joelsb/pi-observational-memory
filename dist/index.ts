@@ -319,6 +319,7 @@ var OM_OBSERVATIONS_RECORDED = "om.observations.recorded";
 var OM_REFLECTIONS_RECORDED = "om.reflections.recorded";
 var OM_OBSERVATIONS_DROPPED = "om.observations.dropped";
 var OM_FOLDED = "om.folded";
+var OM_WORKER_FAILED = "om.worker.failed";
 var RELEVANCE_VALUES = ["low", "medium", "high", "critical"];
 var MEMORY_ID_PATTERN = /^[a-f0-9]{12}$/;
 function isRelevance(value) {
@@ -1389,7 +1390,146 @@ function logAgentStreamError(stage, event) {
   });
 }
 
+// src/account-pool.ts
+import { readFileSync as readFileSync2 } from "node:fs";
+import { join as join3 } from "node:path";
+var MULTI_PASS_DEFAULT_COOLDOWN_MS = 5 * 60 * 1e3;
+var ACCOUNT_COOLDOWN_MS = 60 * 60 * 1e3;
+function isRecord2(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function strings(value) {
+  return Array.isArray(value) ? value.filter((item) => typeof item === "string" && item.length > 0) : [];
+}
+function readJson(path) {
+  try {
+    return JSON.parse(readFileSync2(path, "utf-8"));
+  } catch {
+    return void 0;
+  }
+}
+function readMultiPass(agentDir) {
+  const raw = readJson(join3(agentDir, "multi-pass.json"));
+  if (!isRecord2(raw)) return void 0;
+  const pools = [];
+  for (const pool of Array.isArray(raw.pools) ? raw.pools : []) {
+    if (!isRecord2(pool) || typeof pool.name !== "string" || typeof pool.baseProvider !== "string") continue;
+    pools.push({
+      name: pool.name,
+      baseProvider: pool.baseProvider,
+      members: strings(pool.members),
+      enabled: pool.enabled !== false,
+      ...typeof pool.cooldownMs === "number" && pool.cooldownMs >= 0 ? { cooldownMs: pool.cooldownMs } : {}
+    });
+  }
+  const chains = [];
+  for (const chain of Array.isArray(raw.chains) ? raw.chains : []) {
+    if (!isRecord2(chain) || typeof chain.name !== "string") continue;
+    const entries = (Array.isArray(chain.entries) ? chain.entries : []).filter((entry) => isRecord2(entry) && typeof entry.pool === "string").map((entry) => ({ pool: entry.pool, enabled: entry.enabled !== false }));
+    chains.push({ name: chain.name, enabled: chain.enabled !== false, entries });
+  }
+  const tiers = [];
+  for (const tier of Array.isArray(raw.tiers) ? raw.tiers : []) {
+    if (!isRecord2(tier) || typeof tier.name !== "string" || !isRecord2(tier.models)) continue;
+    const models = {};
+    for (const [provider, id] of Object.entries(tier.models)) if (typeof id === "string" && id) models[provider] = id;
+    tiers.push({ name: tier.name, models });
+  }
+  return { pools, chains, tiers, disabledProviders: strings(raw.disabledProviders) };
+}
+function readExhaustedLedger(agentDir) {
+  const raw = readJson(join3(agentDir, "multi-pass-exhausted.json"));
+  const data = {};
+  if (!isRecord2(raw)) return data;
+  for (const [provider, at] of Object.entries(raw)) if (typeof at === "number" && Number.isFinite(at)) data[provider] = at;
+  return data;
+}
+function poolCandidates(args) {
+  const { multiPass, tier, now } = args;
+  const chain = args.chain ? multiPass.chains.find((candidate) => candidate.name === args.chain && candidate.enabled) : multiPass.chains.find((candidate) => candidate.enabled);
+  const result = { tier, chain: chain?.name, candidates: [], skipped: [] };
+  const models = multiPass.tiers.find((candidate) => candidate.name === tier)?.models;
+  if (!chain || !models) return result;
+  const seen = /* @__PURE__ */ new Set();
+  for (const entry of chain.entries) {
+    if (!entry.enabled) continue;
+    const pool = multiPass.pools.find((candidate) => candidate.name === entry.pool && candidate.enabled);
+    const id = pool ? models[pool.baseProvider] : void 0;
+    if (!pool || !id) continue;
+    const poolCooldown = pool.cooldownMs ?? MULTI_PASS_DEFAULT_COOLDOWN_MS;
+    for (const provider of pool.members) {
+      if (seen.has(provider)) continue;
+      seen.add(provider);
+      if (multiPass.disabledProviders.includes(provider)) {
+        result.skipped.push({ provider, reason: "disabled" });
+        continue;
+      }
+      const exhaustedAt = args.ledger?.[provider];
+      if (exhaustedAt !== void 0 && now - exhaustedAt < poolCooldown) {
+        result.skipped.push({ provider, reason: "exhausted" });
+        continue;
+      }
+      const failedAt = args.failedAt?.get(provider);
+      if (failedAt !== void 0 && now - failedAt < ACCOUNT_COOLDOWN_MS) {
+        result.skipped.push({ provider, reason: "cooling down" });
+        continue;
+      }
+      result.candidates.push({ provider, id, pool: pool.name });
+    }
+  }
+  return result;
+}
+var RATE_LIMIT_PATTERNS = [
+  /usage.?limit/i,
+  /rate.?limit/i,
+  /spend.?limit/i,
+  /limit.*reached/i,
+  /too many requests/i,
+  /overloaded/i,
+  /capacity/i,
+  /\b429\b/,
+  /quota/i,
+  /out of (extra )?usage/i,
+  /credit balance is too low/i,
+  /insufficient[_ ]credit/i
+];
+var AUTH_PATTERNS = [
+  /\b401\b/,
+  /authentication[_ ]error/i,
+  /authentication failed/i,
+  /unauthori[sz]ed/i,
+  /invalid.{0,12}api.?key/i,
+  /no API key/i,
+  /OAuth/,
+  /refresh token/i
+];
+function isRotatableError(message) {
+  return RATE_LIMIT_PATTERNS.some((pattern) => pattern.test(message)) || AUTH_PATTERNS.some((pattern) => pattern.test(message));
+}
+var TIMEOUT_PATTERNS = [/timed?.?out/i, /ETIMEDOUT/, /deadline exceeded/i];
+function classifyWorkerError(message) {
+  if (RATE_LIMIT_PATTERNS.some((pattern) => pattern.test(message))) return "429";
+  if (AUTH_PATTERNS.some((pattern) => pattern.test(message))) return "auth";
+  if (TIMEOUT_PATTERNS.some((pattern) => pattern.test(message))) return "timeout";
+  return "other";
+}
+
 // src/agents/worker-usage.ts
+var FAILURE_MESSAGE_MAX_CHARS = 200;
+function workerFailureRecord(stage, model, thinking, error, next = {}) {
+  const { provider, id } = model ?? {};
+  const message = error instanceof Error ? error.message : String(error);
+  return {
+    stage,
+    ...typeof provider === "string" ? { provider } : {},
+    ...typeof id === "string" ? { model: id } : {},
+    thinking,
+    errorClass: classifyWorkerError(message),
+    message: message.slice(0, FAILURE_MESSAGE_MAX_CHARS),
+    ...next.rotatedTo !== void 0 ? { rotatedTo: next.rotatedTo } : {},
+    ...next.fallbackUsed ? { fallbackUsed: true } : {}
+  };
+}
 var TOKEN_FIELDS = ["input", "output", "cacheRead", "cacheWrite", "totalTokens"];
 function finite(value) {
   return typeof value === "number" && Number.isFinite(value) ? value : void 0;
@@ -2000,6 +2140,7 @@ async function catchUpObserver(args) {
       if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
       const errorMessage = error instanceof Error ? error.message : String(error);
       debugLog("compaction.catch_up.error", { chunkIndex, errorMessage });
+      pi.appendEntry(OM_WORKER_FAILED, workerFailureRecord("observer", resolved.model, thinkingLevel, error));
       if (ctx.hasUI) ctx.ui.notify(`Observational memory: catch-up observer failed: ${errorMessage}`, "warning");
       return { ...result, stoppedBecause: "error" };
     }
@@ -2855,123 +2996,6 @@ Crystallize any missing durable facts or patterns into new reflections. If nothi
   return acceptedReflections.length > 0 ? acceptedReflections : void 0;
 }
 
-// src/account-pool.ts
-import { readFileSync as readFileSync2 } from "node:fs";
-import { join as join3 } from "node:path";
-var MULTI_PASS_DEFAULT_COOLDOWN_MS = 5 * 60 * 1e3;
-var ACCOUNT_COOLDOWN_MS = 60 * 60 * 1e3;
-function isRecord2(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-function strings(value) {
-  return Array.isArray(value) ? value.filter((item) => typeof item === "string" && item.length > 0) : [];
-}
-function readJson(path) {
-  try {
-    return JSON.parse(readFileSync2(path, "utf-8"));
-  } catch {
-    return void 0;
-  }
-}
-function readMultiPass(agentDir) {
-  const raw = readJson(join3(agentDir, "multi-pass.json"));
-  if (!isRecord2(raw)) return void 0;
-  const pools = [];
-  for (const pool of Array.isArray(raw.pools) ? raw.pools : []) {
-    if (!isRecord2(pool) || typeof pool.name !== "string" || typeof pool.baseProvider !== "string") continue;
-    pools.push({
-      name: pool.name,
-      baseProvider: pool.baseProvider,
-      members: strings(pool.members),
-      enabled: pool.enabled !== false,
-      ...typeof pool.cooldownMs === "number" && pool.cooldownMs >= 0 ? { cooldownMs: pool.cooldownMs } : {}
-    });
-  }
-  const chains = [];
-  for (const chain of Array.isArray(raw.chains) ? raw.chains : []) {
-    if (!isRecord2(chain) || typeof chain.name !== "string") continue;
-    const entries = (Array.isArray(chain.entries) ? chain.entries : []).filter((entry) => isRecord2(entry) && typeof entry.pool === "string").map((entry) => ({ pool: entry.pool, enabled: entry.enabled !== false }));
-    chains.push({ name: chain.name, enabled: chain.enabled !== false, entries });
-  }
-  const tiers = [];
-  for (const tier of Array.isArray(raw.tiers) ? raw.tiers : []) {
-    if (!isRecord2(tier) || typeof tier.name !== "string" || !isRecord2(tier.models)) continue;
-    const models = {};
-    for (const [provider, id] of Object.entries(tier.models)) if (typeof id === "string" && id) models[provider] = id;
-    tiers.push({ name: tier.name, models });
-  }
-  return { pools, chains, tiers, disabledProviders: strings(raw.disabledProviders) };
-}
-function readExhaustedLedger(agentDir) {
-  const raw = readJson(join3(agentDir, "multi-pass-exhausted.json"));
-  const data = {};
-  if (!isRecord2(raw)) return data;
-  for (const [provider, at] of Object.entries(raw)) if (typeof at === "number" && Number.isFinite(at)) data[provider] = at;
-  return data;
-}
-function poolCandidates(args) {
-  const { multiPass, tier, now } = args;
-  const chain = args.chain ? multiPass.chains.find((candidate) => candidate.name === args.chain && candidate.enabled) : multiPass.chains.find((candidate) => candidate.enabled);
-  const result = { tier, chain: chain?.name, candidates: [], skipped: [] };
-  const models = multiPass.tiers.find((candidate) => candidate.name === tier)?.models;
-  if (!chain || !models) return result;
-  const seen = /* @__PURE__ */ new Set();
-  for (const entry of chain.entries) {
-    if (!entry.enabled) continue;
-    const pool = multiPass.pools.find((candidate) => candidate.name === entry.pool && candidate.enabled);
-    const id = pool ? models[pool.baseProvider] : void 0;
-    if (!pool || !id) continue;
-    const poolCooldown = pool.cooldownMs ?? MULTI_PASS_DEFAULT_COOLDOWN_MS;
-    for (const provider of pool.members) {
-      if (seen.has(provider)) continue;
-      seen.add(provider);
-      if (multiPass.disabledProviders.includes(provider)) {
-        result.skipped.push({ provider, reason: "disabled" });
-        continue;
-      }
-      const exhaustedAt = args.ledger?.[provider];
-      if (exhaustedAt !== void 0 && now - exhaustedAt < poolCooldown) {
-        result.skipped.push({ provider, reason: "exhausted" });
-        continue;
-      }
-      const failedAt = args.failedAt?.get(provider);
-      if (failedAt !== void 0 && now - failedAt < ACCOUNT_COOLDOWN_MS) {
-        result.skipped.push({ provider, reason: "cooling down" });
-        continue;
-      }
-      result.candidates.push({ provider, id, pool: pool.name });
-    }
-  }
-  return result;
-}
-var RATE_LIMIT_PATTERNS = [
-  /usage.?limit/i,
-  /rate.?limit/i,
-  /spend.?limit/i,
-  /limit.*reached/i,
-  /too many requests/i,
-  /overloaded/i,
-  /capacity/i,
-  /\b429\b/,
-  /quota/i,
-  /out of (extra )?usage/i,
-  /credit balance is too low/i,
-  /insufficient[_ ]credit/i
-];
-var AUTH_PATTERNS = [
-  /\b401\b/,
-  /authentication[_ ]error/i,
-  /authentication failed/i,
-  /unauthori[sz]ed/i,
-  /invalid.{0,12}api.?key/i,
-  /no API key/i,
-  /OAuth/,
-  /refresh token/i
-];
-function isRotatableError(message) {
-  return RATE_LIMIT_PATTERNS.some((pattern) => pattern.test(message)) || AUTH_PATTERNS.some((pattern) => pattern.test(message));
-}
-
 // src/hooks/consolidation-trigger.ts
 function sourceEntriesAfter(entries, index) {
   return entries.slice(index + 1).filter(isSourceEntry);
@@ -3054,6 +3078,11 @@ function workerRecord(runtime, stage, run) {
   const record = workerRunRecord(stage, run.worker.model, workerThinkingLevel2(runtime, stage, run.worker), run.usage);
   return run.rotations === void 0 ? record : { ...record, rotations: run.rotations };
 }
+function workerFailureSink(pi, runtime, stage) {
+  return (worker, error, next) => {
+    appendEntry(pi, OM_WORKER_FAILED, workerFailureRecord(stage, worker.model, workerThinkingLevel2(runtime, stage, worker), error, next));
+  };
+}
 function makeModelResolver(runtime, ctx) {
   const cached = /* @__PURE__ */ new Map();
   let fallbackActive;
@@ -3127,7 +3156,7 @@ function makeModelResolver(runtime, ctx) {
   return { resolve, resolveFallback, rotate };
 }
 var MAX_ROTATIONS = 16;
-async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal) {
+async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal, onFailure) {
   let rotations = 0;
   const attempt = async (worker) => {
     const usage = createUsageAccumulator();
@@ -3149,6 +3178,7 @@ async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal
         if (!next) throw error;
         rotations += 1;
         const nextProvider = next.model?.provider;
+        onFailure(current, error, nextProvider === void 0 ? {} : { rotatedTo: nextProvider });
         debugLog(`${stage}.account_rotated`, { from: failedProvider, to: nextProvider, rotations });
         if (ctx.hasUI && ctx.ui) {
           ctx.ui.notify(
@@ -3161,9 +3191,12 @@ async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal
     }
   } catch (primaryError) {
     if (signal?.aborted) throw primaryError;
-    if (current.fallbackUsed === true) throw primaryError;
-    const fallback = await resolver.resolveFallback(stage);
-    if (!fallback) throw primaryError;
+    const fallback = current.fallbackUsed === true ? void 0 : await resolver.resolveFallback(stage);
+    if (!fallback) {
+      onFailure(current, primaryError);
+      throw primaryError;
+    }
+    onFailure(current, primaryError, { fallbackUsed: true });
     const message = primaryError instanceof Error ? primaryError.message : String(primaryError);
     debugLog(`${stage}.fallback_retry`, {
       primaryError: message,
@@ -3176,7 +3209,12 @@ async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal
         "warning"
       );
     }
-    return await attempt(fallback);
+    try {
+      return await attempt(fallback);
+    } catch (fallbackError) {
+      if (!signal?.aborted) onFailure(fallback, fallbackError);
+      throw fallbackError;
+    }
   }
 }
 function registerConsolidationTrigger(pi, runtime, hooks = {}) {
@@ -3366,7 +3404,7 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
       thinkingLevel: workerThinkingLevel2(runtime, "observer", worker),
       modelRegistry: ctx.modelRegistry,
       onUsage
-    }), consolidationSignal(runtime));
+    }), consolidationSignal(runtime), workerFailureSink(pi, runtime, "observer"));
   } catch (error) {
     if (wasAborted(runtime)) {
       debugLog("observer.aborted", { coversUpToId });
@@ -3445,7 +3483,7 @@ async function runReflectorStage(pi, runtime, ctx, resolver) {
       modelRegistry: ctx.modelRegistry,
       onUsage
     });
-  }, consolidationSignal(runtime));
+  }, consolidationSignal(runtime), workerFailureSink(pi, runtime, "reflector"));
   if (wasAborted(runtime)) {
     debugLog("reflector.aborted", {});
     return { outcome: "abort", sameRunReflections: [] };
@@ -3527,7 +3565,7 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
       modelRegistry: ctx.modelRegistry,
       onUsage
     });
-  }, consolidationSignal(runtime));
+  }, consolidationSignal(runtime), workerFailureSink(pi, runtime, "dropper"));
   if (wasAborted(runtime)) {
     debugLog("dropper.aborted", {});
     return "abort";

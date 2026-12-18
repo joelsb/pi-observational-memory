@@ -114,8 +114,15 @@ describe("account pool rotation", () => {
 
 	function pipelineCtx(reg = registry()) {
 		const entries = [textCustomMessage("raw-1", "aaaaaaaa")];
+		// Ledger entries; failed attempts (`om.worker.failed`) go to `failures`.
 		const appended: { customType: string; data: any }[] = [];
-		const pi = { appendEntry: vi.fn((customType: string, data: unknown) => appended.push({ customType, data })) };
+		const failures: any[] = [];
+		const pi = {
+			appendEntry: vi.fn((customType: string, data: unknown) => {
+				if (customType === "om.worker.failed") failures.push(data);
+				else appended.push({ customType, data });
+			}),
+		};
 		const ctx = {
 			cwd: join(root, "project"),
 			hasUI: false,
@@ -123,7 +130,7 @@ describe("account pool rotation", () => {
 			modelRegistry: reg,
 			sessionManager: { getBranch: () => entries, getSessionId: () => "session-1" },
 		};
-		return { pi, ctx, appended };
+		return { pi, ctx, appended, failures };
 	}
 
 	it("rotates the observer to the next account in the same run on a spend-limit 429", async () => {
@@ -159,12 +166,13 @@ describe("account pool rotation", () => {
 		const runtime = tierRuntime();
 		mockAgents.runObserver.mockReset();
 		mockAgents.runObserver.mockRejectedValue(new ObserverStreamError("error", "400 invalid_request_error: prompt is too long"));
-		const { pi, ctx, appended } = pipelineCtx();
+		const { pi, ctx, appended, failures } = pipelineCtx();
 
 		await runConsolidationPipeline(pi as any, runtime, ctx as any);
 
 		expect(mockAgents.runObserver).toHaveBeenCalledTimes(1);
 		expect(appended).toHaveLength(0);
+		expect(failures).toEqual([expect.objectContaining({ provider: "anthropic", errorClass: "other" })]);
 		expect(runtime.lastObserverError).toContain("prompt is too long");
 		expect([...runtime.accountFailedAt.keys()]).toEqual([]);
 	});
@@ -191,6 +199,11 @@ describe("account pool rotation", () => {
 			"openai-codex-2/gpt-6.2-sol",
 		]);
 		expect(first.appended[0]!.data.worker).toMatchObject({ provider: "openai-codex-2", model: "gpt-6.2-sol", rotations: 3 });
+		expect(first.failures.map((failure) => [failure.provider, failure.errorClass, failure.rotatedTo])).toEqual([
+			["anthropic", "429", "anthropic-2"],
+			["anthropic-2", "429", "anthropic-3"],
+			["anthropic-3", "auth", "openai-codex-2"],
+		]);
 
 		// A later run starts on the first account that has not failed.
 		const second = pipelineCtx();
@@ -210,10 +223,13 @@ describe("account pool rotation", () => {
 			.mockRejectedValueOnce(new ObserverStreamError("error", SPEND_LIMIT))
 			.mockRejectedValueOnce(new ObserverStreamError("error", "usage limit reached"))
 			.mockResolvedValueOnce([obs]);
-		const { pi, ctx, appended } = pipelineCtx();
+		const { pi, ctx, appended, failures } = pipelineCtx();
 
 		await runConsolidationPipeline(pi as any, runtime, ctx as any);
 
+		expect(failures).toHaveLength(4);
+		expect(failures[3]).toMatchObject({ stage: "observer", provider: "openai-codex-2", errorClass: "429", message: expect.stringContaining("usage limit reached"), fallbackUsed: true });
+		expect(failures[3]).not.toHaveProperty("rotatedTo");
 		expect(mockAgents.runObserver).toHaveBeenCalledTimes(5);
 		expect(mockAgents.runObserver.mock.calls[4]![0]).toMatchObject({ model: { provider: "local", id: "backup" }, thinkingLevel: "low" });
 		expect(appended[0]!.data.worker).toMatchObject({ provider: "local", model: "backup", rotations: 3 });

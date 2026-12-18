@@ -2,6 +2,8 @@ export const OM_OBSERVATIONS_RECORDED = "om.observations.recorded";
 export const OM_REFLECTIONS_RECORDED = "om.reflections.recorded";
 export const OM_OBSERVATIONS_DROPPED = "om.observations.dropped";
 export const OM_FOLDED = "om.folded";
+/** One failed memory-worker attempt (see {@link WorkerFailureRecord}); never read by the ledger fold. */
+export const OM_WORKER_FAILED = "om.worker.failed";
 
 export const RELEVANCE_VALUES = ["low", "medium", "high", "critical"] as const;
 export type Relevance = (typeof RELEVANCE_VALUES)[number];
@@ -43,6 +45,25 @@ export type Reflection = {
  * entry the run produced. Optional: entries written before it existed lack it.
  * Usage is summed over the run's assistant turns; absent fields were not reported.
  */
+/**
+ * Data of an `om.worker.failed` entry: one failed worker attempt, including an
+ * attempt the run then rotated past or retried on the fallback model. Model and
+ * error only, never prompt or session text.
+ */
+export type WorkerFailureRecord = {
+	stage: "observer" | "reflector" | "dropper";
+	provider?: string;
+	model?: string;
+	thinking?: string;
+	errorClass: "429" | "auth" | "timeout" | "other";
+	/** Error message, at most 200 characters. */
+	message: string;
+	/** Provider of the pooled account the run rotated to after this failure. */
+	rotatedTo?: string;
+	/** True when the run retried on `fallbackModel` after this failure. */
+	fallbackUsed?: true;
+};
+
 export type WorkerRunRecord = {
 	stage: "observer" | "reflector" | "dropper";
 	provider?: string;

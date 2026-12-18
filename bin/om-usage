@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Total observational-memory worker runs, tokens and cost per stage and model from recent pi sessions.
-// Usage: om-usage [--days N] [--dir <sessions dir>]   (defaults: 3, ~/.pi/agent/sessions)
+// Usage: om-usage [--days N] [--dir <sessions dir>] [--by-day]   (defaults: 3, ~/.pi/agent/sessions)
 import { main } from "./om-usage.mjs";
 
 process.exitCode = await main();

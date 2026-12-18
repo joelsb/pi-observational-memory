@@ -1,13 +1,14 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { runObserver } from "../agents/observer/agent.js";
-import { createUsageAccumulator, workerRunRecord } from "../agents/worker-usage.js";
+import { createUsageAccumulator, workerFailureRecord, workerRunRecord } from "../agents/worker-usage.js";
 import { resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens, workerThinkingLevel } from "../config.js";
 import { debugLog } from "../debug-log.js";
 import type { Runtime } from "../runtime.js";
 import { serializeSourceAddressedBranchEntries } from "../serialize.js";
 import {
 	OM_OBSERVATIONS_RECORDED,
+	OM_WORKER_FAILED,
 	boundWorkerMemory,
 	buildObservationsRecordedData,
 	fullProjection,
@@ -114,6 +115,7 @@ export async function catchUpObserver(args: CatchUpArgs): Promise<CatchUpResult>
 			if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
 			const errorMessage = error instanceof Error ? error.message : String(error);
 			debugLog("compaction.catch_up.error", { chunkIndex, errorMessage });
+			pi.appendEntry(OM_WORKER_FAILED, workerFailureRecord("observer", resolved.model, thinkingLevel, error));
 			if (ctx.hasUI) ctx.ui.notify(`Observational memory: catch-up observer failed: ${errorMessage}`, "warning");
 			return { ...result, stoppedBecause: "error" };
 		}
