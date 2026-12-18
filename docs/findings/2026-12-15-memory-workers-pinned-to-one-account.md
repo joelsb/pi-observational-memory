@@ -17,7 +17,7 @@ Stage models were configured as a fixed `{provider, id}` (`anthropic-2`). `Runti
 - Passing: `npm test` printed `Tests  429 passed (429)`. The resolver against the real Mac config printed `anthropic/claude-sonnet-5-5 > anthropic-2/claude-sonnet-5-5 > anthropic-3/claude-sonnet-5-5 > openai-codex-2/gpt-6.2-sol`.
 
 ## Status
-unverified in a live session: tier settings were applied on all four machines on 2026-12-15, not yet watched rotating on a real 429.
+proven working: the JSB-65 measurement agent read `worker.rotations` on 2026-12-18 and found 3 rotated runs on 2026-12-17 on each of Mac, ssh-joel and OMEN, each ending with recorded output on `anthropic-3` or `openai-codex-2`.
 
 ## Do not undo
 Do not set stage keys back to a fixed `{provider, id}` on a machine with pi-multi-pass pools.
