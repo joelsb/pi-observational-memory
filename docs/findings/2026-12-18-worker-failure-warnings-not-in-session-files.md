@@ -10,7 +10,9 @@ Zero failures, so account rotation is healthy. Every match the search found was 
 Worker failures are shown with `ctx.ui.notify(..., "warning")` (`src/runtime.ts`, `src/hooks/consolidation-trigger.ts`, `src/hooks/compaction-catch-up.ts`). pi renders notify in the TUI and does not append it to the session `.jsonl`. `debugLog` writes `~/.pi/agent/observational-memory/debug.ndjson` only when debug logging is enabled, and no machine has that file.
 
 ## Fix
-None in code. Measure worker health from what is persisted: `worker.rotations` and `worker.provider` on `om.*` ledger entries. A run that fails on every account leaves no entry and stays invisible.
+Commit f55bcaf: every failed worker attempt (consolidation observer, reflector, dropper, and the compaction catch-up observer), including one that rotates to another account or retries on `fallbackModel`, appends a custom entry `om.worker.failed` with `{ stage, provider, model, thinking, errorClass, message }` and `rotatedTo` or `fallbackUsed`.
+`errorClass` is `429`, `auth`, `timeout` or `other`; `message` is cut to 200 characters.
+Count failures with `bin/om-usage --days N`, which reads those entries by their own timestamp, never `ui.notify` text.
 
 ## Proof
 - Failing method: session-file search printed only quoted source lines, for example `Observational memory: ${phase} failed: ${message}` in a `toolResult`, and 0 real warnings on all four machines.
@@ -20,4 +22,5 @@ None in code. Measure worker health from what is persisted: `worker.rotations` a
 unverified: no session was watched showing a notify warning while its file was read.
 
 ## Do not undo
-Do not report a session-file warning count as worker health.
+Do not report a session-file warning count as worker health: count `om.worker.failed` entries.
+Do not drop the `om.worker.failed` append from the rotation or fallback paths: those attempts end in a successful run and leave no other trace.
