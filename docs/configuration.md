@@ -230,6 +230,8 @@ Every ledger entry a worker writes (`om.observations.recorded`, `om.reflections.
 Every failed worker attempt, including one the run then rotated past or retried on `fallbackModel`, appends an `om.worker.failed` entry with `{ stage, provider, model, thinking, errorClass, message }` plus `rotatedTo` (the account tried next) or `fallbackUsed: true` (the fallback was tried next); `errorClass` is `429` (rate limit, quota, spend or credit), `auth`, `timeout` or `other`, and `message` is the error cut to 200 characters, never prompt or session text.
 `bin/om-usage --days N` totals runs, tokens and cost per stage and model and counts failed attempts per stage, provider and error class, counting only entries whose own timestamp is inside the window; `--by-day` adds runs and cost per UTC day, stage and model.
 
+To compare chat and memory for the same five minutes, run `bin/om-usage --from 2026-12-19T10:00:00Z --to 2026-12-19T10:05:00Z` (optional `--dir <sessions dir>`). Use UTC timestamps with seconds and optional three-digit milliseconds. The start is included and the end excluded. Only timestamped assistant messages and memory ledger records count. Copied records with the same source, timestamp and entry ID count once. Rows group by the recorded provider account alias, or `unknown` when absent. `estimate` sums recorded costs only (`-` if none), `zero` counts explicitly zero estimates, and `missing` counts records without a numeric cost. These local estimates are neither billed charges nor provider balances. No provider is queried.
+
 ### Account rotation with pi-multi-pass
 
 A stage key may name a capability tier instead of one account:

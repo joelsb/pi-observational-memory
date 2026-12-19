@@ -16,7 +16,8 @@ const STAGE_BY_TYPE = {
 	"om.observations.dropped": "dropper",
 };
 const STAGES = ["observer", "reflector", "dropper"];
-const FIELDS = ["input", "output", "cacheRead", "cacheWrite", "cost"];
+const TOKEN_FIELDS = ["input", "output", "cacheRead", "cacheWrite"];
+const FIELDS = [...TOKEN_FIELDS, "cost"];
 
 const WORKER_FAILED = "om.worker.failed";
 
@@ -117,13 +118,63 @@ export async function summarizeUsage({ sessionsDir, days, now = Date.now() }) {
 	return { files: files.length, rows: sorted, unrecorded, byDay, failures };
 }
 
+async function printWindow({ sessionsDir, from, to }) {
+	const start = Date.parse(from), end = Date.parse(to);
+	const rows = new Map();
+	const seen = new Set();
+	for (const file of jsonlFilesSince(sessionsDir, -Infinity)) {
+		const lines = createInterface({ input: createReadStream(file.path, "utf8"), crlfDelay: Infinity });
+		for await (const line of lines) {
+			let entry;
+			try { entry = JSON.parse(line); } catch { continue; }
+			const at = Date.parse(entry?.timestamp);
+			if (!(start <= at && at < end)) continue;
+			const chat = entry.type === "message" && entry.message?.role === "assistant";
+			if (!chat && !(entry.type === "custom" && Object.hasOwn(STAGE_BY_TYPE, entry.customType))) continue;
+			const source = chat ? entry.message : entry.data?.worker;
+			const kind = chat ? "chat" : "memory";
+			const account = typeof source?.provider === "string" ? source.provider : "unknown";
+			if (typeof entry.id === "string" && entry.id) {
+				const identity = JSON.stringify([kind, at, entry.id]);
+				if (seen.has(identity)) continue;
+				seen.add(identity);
+			}
+			const key = JSON.stringify([kind, account]);
+			const row = rows.get(key) ?? { kind, account, runs: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, zero: 0, missing: 0 };
+			row.runs++;
+			for (const field of TOKEN_FIELDS) row[field] += number(source?.usage?.[field]);
+			const cost = chat ? source.usage?.cost?.total : source?.usage?.cost;
+			if (Number.isFinite(cost)) {
+				row.cost += cost;
+				if (cost === 0) row.zero++;
+			} else row.missing++;
+			rows.set(key, row);
+		}
+	}
+	console.log(`om-usage: [${from}, ${to}) - recorded estimates only, not a bill or provider balance`);
+	const ordered = [...rows.values()].sort((a, b) => a.kind.localeCompare(b.kind) || a.account.localeCompare(b.account));
+	console.log(ordered.length ? table(
+		["source", "account", "runs", "input", "output", "cacheRead", "cacheWrite", "estimate", "zero", "missing"],
+		ordered.map(r => [r.kind, r.account, ...[r.runs, r.input, r.output, r.cacheRead, r.cacheWrite].map(String),
+			r.runs === r.missing ? "-" : `$${r.cost.toFixed(4)}`, String(r.zero), String(r.missing)]),
+	) : "no matching entries");
+}
+
 function parseArgs(argv) {
 	const args = { days: 3, sessionsDir: join(homedir(), ".pi", "agent", "sessions"), byDay: false };
 	for (let i = 0; i < argv.length; i++) {
 		if (argv[i] === "--days") args.days = Number(argv[++i]);
+		else if (argv[i] === "--from" || argv[i] === "--to") args[argv[i].slice(2)] = argv[++i];
 		else if (argv[i] === "--by-day") args.byDay = true;
 		else if (argv[i] === "--dir") args.sessionsDir = argv[++i];
 		else return { error: `unknown argument: ${argv[i]}` };
+	}
+	if ("from" in args || "to" in args) {
+		const utc = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
+		const valid = value => utc.test(value) && Number.isFinite(Date.parse(value)) &&
+			new Date(value).toISOString() === (value.includes(".") ? value : value.replace("Z", ".000Z"));
+		if (!valid(args.from) || !valid(args.to) || Date.parse(args.from) >= Date.parse(args.to) || argv.includes("--days") || args.byDay)
+			return { error: "use --from and --to with increasing UTC timestamps, without --days or --by-day" };
 	}
 	if (!Number.isFinite(args.days) || args.days <= 0) return { error: "--days must be a positive number" };
 	return args;
@@ -138,8 +189,12 @@ function table(header, rows, leftColumns = 2) {
 export async function main(argv = process.argv.slice(2)) {
 	const args = parseArgs(argv);
 	if (args.error) {
-		console.error(`om-usage: ${args.error}\nusage: om-usage [--days N] [--dir <sessions dir>] [--by-day]`);
+		console.error(`om-usage: ${args.error}\nusage: om-usage [--dir <sessions dir>] [--days N [--by-day] | --from UTC --to UTC]`);
 		return 2;
+	}
+	if (args.from || args.to) {
+		await printWindow(args);
+		return 0;
 	}
 	const summary = await summarizeUsage(args);
 	const int = (n) => Math.round(n).toLocaleString("en-US");
