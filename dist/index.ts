@@ -255,7 +255,7 @@ function normalizeSettingsConfig(value) {
     const stageModel = normalizeStageModel(value[STAGE_MODEL_KEY[stage]]);
     if (stageModel) normalized[STAGE_MODEL_KEY[stage]] = stageModel;
   }
-  const fallbackModel = normalizeModel(value.fallbackModel);
+  const fallbackModel = normalizeStageModel(value.fallbackModel);
   if (fallbackModel) normalized.fallbackModel = fallbackModel;
   const chain = nonEmptyString(value.chain);
   if (chain) normalized.chain = chain;
@@ -1501,7 +1501,8 @@ var AUTH_PATTERNS = [
   /invalid.{0,12}api.?key/i,
   /no API key/i,
   /OAuth/,
-  /refresh token/i
+  /refresh token/i,
+  /token has expired/i
 ];
 function isRotatableError(message) {
   return RATE_LIMIT_PATTERNS.some((pattern) => pattern.test(message)) || AUTH_PATTERNS.some((pattern) => pattern.test(message));
@@ -3066,10 +3067,13 @@ function observerChunkContextWindow(runtime, ctx, resolved) {
   }
   const fallback = runtime.config.fallbackModel;
   if (!fallback) return primary;
-  const fallbackModel = ctx.modelRegistry.find?.(fallback.provider, fallback.id);
+  const fallbackTargets = isTierModel(fallback) ? typeof runtime.fallbackPool === "function" ? runtime.fallbackPool()?.candidates ?? [] : [] : [fallback];
+  let usableFallback;
+  for (const target of fallbackTargets) {
+    const window = ctx.modelRegistry.find?.(target.provider, target.id)?.contextWindow;
+    if (typeof window === "number" && window > 0 && !(usableFallback !== void 0 && usableFallback <= window)) usableFallback = window;
+  }
   const usablePrimary = typeof primary === "number" && primary > 0 ? primary : void 0;
-  const fallbackWindow = fallbackModel?.contextWindow;
-  const usableFallback = typeof fallbackWindow === "number" && fallbackWindow > 0 ? fallbackWindow : void 0;
   if (usablePrimary === void 0) return usableFallback;
   if (usableFallback === void 0) return usablePrimary;
   return Math.min(usablePrimary, usableFallback);
@@ -3086,6 +3090,7 @@ function workerFailureSink(pi, runtime, stage) {
 function makeModelResolver(runtime, ctx) {
   const cached = /* @__PURE__ */ new Map();
   let fallbackActive;
+  let fallbackExclude;
   const resolve = async (stage) => {
     if (fallbackActive) {
       runtime.resolveFailureNotified = false;
@@ -3112,7 +3117,7 @@ function makeModelResolver(runtime, ctx) {
     }
     return void 0;
   };
-  const resolveFallback = async (stage) => {
+  const resolveFallback = async (stage, failed) => {
     if (fallbackActive) return fallbackActive;
     const resolveFallbackModel = runtime.resolveFallbackModel;
     if (typeof resolveFallbackModel !== "function") {
@@ -3125,7 +3130,8 @@ function makeModelResolver(runtime, ctx) {
       hasUI: ctx.hasUI,
       ui: ctx.ui
     };
-    const result = await resolveFallbackModel.call(runtime, resolvedCtx, stage);
+    fallbackExclude = failed;
+    const result = await resolveFallbackModel.call(runtime, resolvedCtx, stage, failed);
     if (!result.ok) {
       debugLog(`${stage}.fallback_unavailable`, { reason: result.reason });
       return void 0;
@@ -3138,20 +3144,24 @@ function makeModelResolver(runtime, ctx) {
     });
     return resolved;
   };
-  const rotate = async (stage, failedProvider) => {
+  const rotate = async (stage, failedProvider, fallback) => {
     if (typeof runtime.rotateAccount !== "function") return void 0;
     const result = await runtime.rotateAccount({
       model: ctx.model,
       modelRegistry: ctx.modelRegistry,
       hasUI: ctx.hasUI,
       ui: ctx.ui
-    }, stage, failedProvider);
+    }, stage, failedProvider, fallback, fallback ? fallbackExclude : void 0);
     if (!result.ok) {
       debugLog(`${stage}.rotation_exhausted`, { reason: result.reason });
       return void 0;
     }
-    cached.set(stage, result);
-    return workerHeadersFor(ctx, result);
+    if (!fallback) {
+      cached.set(stage, result);
+      return workerHeadersFor(ctx, result);
+    }
+    fallbackActive = workerHeadersFor(ctx, { ...result, fallbackUsed: true });
+    return fallbackActive;
   };
   return { resolve, resolveFallback, rotate };
 }
@@ -3162,11 +3172,12 @@ async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal
     const usage = createUsageAccumulator();
     const value = await work(worker, usage.add);
     const run = { value, worker, usage: usage.total() };
-    if (resolved.pooled === true) run.rotations = rotations;
+    if (resolved.pooled === true || worker.pooled === true) run.rotations = rotations;
     return run;
   };
   let current = resolved;
-  try {
+  const runRotating = async (start) => {
+    current = start;
     for (; ; ) {
       try {
         return await attempt(current);
@@ -3174,7 +3185,7 @@ async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal
         const message = error instanceof Error ? error.message : String(error);
         if (signal?.aborted || current.pooled !== true || !isRotatableError(message) || rotations >= MAX_ROTATIONS) throw error;
         const failedProvider = current.model?.provider ?? "unknown";
-        const next = await resolver.rotate(stage, failedProvider);
+        const next = await resolver.rotate(stage, failedProvider, current.fallbackUsed === true);
         if (!next) throw error;
         rotations += 1;
         const nextProvider = next.model?.provider;
@@ -3189,9 +3200,13 @@ async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal
         current = next;
       }
     }
+  };
+  try {
+    return await runRotating(resolved);
   } catch (primaryError) {
     if (signal?.aborted) throw primaryError;
-    const fallback = current.fallbackUsed === true ? void 0 : await resolver.resolveFallback(stage);
+    const failedModel = current.model;
+    const fallback = current.fallbackUsed === true ? void 0 : await resolver.resolveFallback(stage, failedModel);
     if (!fallback) {
       onFailure(current, primaryError);
       throw primaryError;
@@ -3210,9 +3225,9 @@ async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal
       );
     }
     try {
-      return await attempt(fallback);
+      return await runRotating(fallback);
     } catch (fallbackError) {
-      if (!signal?.aborted) onFailure(fallback, fallbackError);
+      if (!signal?.aborted) onFailure(current, fallbackError);
       throw fallbackError;
     }
   }
@@ -3585,6 +3600,10 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
 
 // src/runtime.ts
 import { getAgentDir as getAgentDir3 } from "@earendil-works/pi-coding-agent";
+function withoutModel(pool, model) {
+  if (!model) return pool;
+  return { ...pool, candidates: pool.candidates.filter((candidate) => candidate.provider !== model.provider || candidate.id !== model.id) };
+}
 function hasUsableAuth(auth) {
   if (typeof auth.apiKey === "string" && auth.apiKey.length > 0) return true;
   return countUsableHeaders(auth.headers) > 0;
@@ -3659,9 +3678,8 @@ var Runtime = class {
     if (!fallback.ok) {
       return this.config.fallbackModel ? { ok: false, reason: `${primary.reason}; ${fallback.reason}` } : primary;
     }
-    const target = this.config.fallbackModel;
-    const provider = fallback.model.provider ?? target?.provider ?? "unknown";
-    const id = fallback.model.id ?? target?.id ?? "unknown";
+    const provider = fallback.model.provider ?? "unknown";
+    const id = fallback.model.id ?? "unknown";
     if (ctx.hasUI && ctx.ui) {
       ctx.ui.notify(
         `Observational memory: primary model unavailable (${primary.reason}); using fallback ${provider}/${id}`,
@@ -3678,13 +3696,20 @@ var Runtime = class {
    */
   stagePool(stage, now = Date.now()) {
     const override = stageOverride(this.config, stage);
-    if (!isTierModel(override)) return void 0;
+    return isTierModel(override) ? this.tierPool(override.tier, now) : void 0;
+  }
+  /** The fallback's account pool when `fallbackModel` is a tier, otherwise undefined. */
+  fallbackPool(now = Date.now()) {
+    const target = this.config.fallbackModel;
+    return isTierModel(target) ? this.tierPool(target.tier, now) : void 0;
+  }
+  tierPool(tier, now) {
     const agentDir = this.agentDir ?? getAgentDir3();
     const multiPass = readMultiPass(agentDir);
     if (!multiPass) return void 0;
     return poolCandidates({
       multiPass,
-      tier: override.tier,
+      tier,
       chain: this.config.chain,
       ledger: readExhaustedLedger(agentDir),
       failedAt: this.accountFailedAt,
@@ -3713,11 +3738,12 @@ var Runtime = class {
    * that account for {@link ACCOUNT_COOLDOWN_MS} and resolve the next one.
    * Writes nothing to disk; pi-multi-pass's files stay read-only.
    */
-  async rotateAccount(ctx, stage, failedProvider) {
+  async rotateAccount(ctx, stage, failedProvider, fallback = false, exclude) {
     this.accountFailedAt.set(failedProvider, Date.now());
-    const pool = this.stagePool(stage);
-    if (!pool) return { ok: false, reason: `${stage} has no account pool` };
-    const next = await this.resolvePooled(ctx, pool);
+    const pool = fallback ? this.fallbackPool() : this.stagePool(stage);
+    if (!pool) return { ok: false, reason: `${fallback ? "fallback" : stage} has no account pool` };
+    const resolved = await this.resolvePooled(ctx, withoutModel(pool, exclude));
+    const next = resolved.ok && fallback ? { ...resolved, fallbackUsed: true } : resolved;
     debugLog("resolve.account_rotated", {
       stage,
       from: failedProvider,
@@ -3761,9 +3787,14 @@ var Runtime = class {
    * Returns `ok: false` when unset, identical to the configured primary, absent
    * from the registry, or carrying no usable credentials.
    */
-  async resolveFallbackModel(ctx, stage) {
+  async resolveFallbackModel(ctx, stage, failed) {
     const target = this.config.fallbackModel;
     if (!target) return { ok: false, reason: "no fallback model configured" };
+    if (isTierModel(target)) {
+      const pool = this.fallbackPool();
+      if (!pool) return { ok: false, reason: `fallback tier ${target.tier} has no account pool` };
+      return this.resolvePooled(ctx, withoutModel(pool, failed));
+    }
     const effectivePrimary = this.selectPrimaryModel(ctx, stage, false);
     if (effectivePrimary && effectivePrimary.provider === target.provider && effectivePrimary.id === target.id) {
       return { ok: false, reason: `fallback model ${target.provider}/${target.id} is identical to the effective primary model` };

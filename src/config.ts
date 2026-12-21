@@ -124,8 +124,12 @@ export interface Config {
 	 * Once the fallback resolves, it is reused for the rest of the consolidation
 	 * pass so later stages do not re-pay a known-broken primary. A configured
 	 * fallback that also fails leaves the existing skip/fail-safe behavior intact.
+	 *
+	 * A tier (`{tier}`) fallback walks the `chain`'s pools like a tier stage,
+	 * skipping the account and model that just failed, and rotates on a
+	 * rate-limit, quota or auth error.
 	 */
-	fallbackModel?: ConfiguredModel;
+	fallbackModel?: StageModelConfig;
 	showWorkerNotifications: boolean;
 	passive: boolean;
 	debugLog: boolean;
@@ -423,7 +427,7 @@ function normalizeSettingsConfig(value: Record<string, unknown>): Partial<Config
 		const stageModel = normalizeStageModel(value[STAGE_MODEL_KEY[stage]]);
 		if (stageModel) normalized[STAGE_MODEL_KEY[stage]] = stageModel;
 	}
-	const fallbackModel = normalizeModel(value.fallbackModel);
+	const fallbackModel = normalizeStageModel(value.fallbackModel);
 	if (fallbackModel) normalized.fallbackModel = fallbackModel;
 	const chain = nonEmptyString(value.chain);
 	if (chain) normalized.chain = chain;

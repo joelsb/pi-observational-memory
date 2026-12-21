@@ -16,7 +16,7 @@ vi.mock("../src/agents/observer/agent.js", async (importOriginal) => ({
 	runObserver: mockAgents.runObserver,
 }));
 
-import { isRotatableError, poolCandidates, readMultiPass } from "../src/account-pool.js";
+import { classifyWorkerError, isRotatableError, poolCandidates, readMultiPass } from "../src/account-pool.js";
 import { ObserverStreamError } from "../src/agents/observer/agent.js";
 import { runConsolidationPipeline } from "../src/hooks/consolidation-trigger.js";
 import { registerStatusCommand } from "../src/commands/status.js";
@@ -235,6 +235,57 @@ describe("account pool rotation", () => {
 		expect(appended[0]!.data.worker).toMatchObject({ provider: "local", model: "backup", rotations: 3 });
 	});
 
+	it("a tier fallbackModel runs through the chain's pools, skips the account that just failed and rotates", async () => {
+		writeJson(join(agentDir, "multi-pass.json"), {
+			...MULTI_PASS,
+			chains: [
+				...MULTI_PASS.chains,
+				{
+					name: "memory",
+					enabled: true,
+					entries: [
+						{ pool: "codex", model: "gpt-6.3-astra", enabled: true },
+						{ pool: "anthropic", model: "claude-sonnet-5-5", enabled: true },
+					],
+				},
+			],
+			tiers: [...MULTI_PASS.tiers, { name: "astra", models: { "openai-codex": "gpt-6.3-astra", anthropic: "claude-sonnet-5-5" } }],
+		});
+		writeJson(join(agentDir, "settings.json"), {
+			"observational-memory": {
+				observerModel: { tier: "astra", thinking: "high" },
+				fallbackModel: { tier: "astra", thinking: "medium" },
+				chain: "memory",
+				observeAfterTokens: 1,
+				reflectAfterTokens: 999_999,
+				showWorkerNotifications: false,
+			},
+		});
+		const runtime = new Runtime();
+		runtime.ensureConfig(join(root, "project"));
+		const obs = observation("ffffffffffff", { sourceEntryIds: ["raw-1"], tokenCount: 4 });
+		mockAgents.runObserver.mockReset();
+		mockAgents.runObserver
+			.mockRejectedValueOnce(new ObserverStreamError("error", "observer stream ended with stopReason \"error\": WebSocket error"))
+			.mockRejectedValueOnce(new ObserverStreamError("error", SPEND_LIMIT))
+			.mockResolvedValueOnce([obs]);
+		const { pi, ctx, appended, failures } = pipelineCtx();
+
+		await runConsolidationPipeline(pi as any, runtime, ctx as any);
+
+		const calls = mockAgents.runObserver.mock.calls.map(([options]) => `${options.model.provider}/${options.model.id}/${options.thinkingLevel}`);
+		expect(calls).toEqual([
+			"openai-codex-2/gpt-6.3-astra/high",
+			"anthropic/claude-sonnet-5-5/medium",
+			"anthropic-2/claude-sonnet-5-5/medium",
+		]);
+		expect(failures.map((failure) => [failure.provider, failure.errorClass, failure.rotatedTo ?? null, failure.fallbackUsed ?? null])).toEqual([
+			["openai-codex-2", "other", null, true],
+			["anthropic", "429", "anthropic-2", null],
+		]);
+		expect(appended[0]!.data.worker).toMatchObject({ provider: "anthropic-2", model: "claude-sonnet-5-5", thinking: "medium" });
+	});
+
 	it("skips accounts with no usable auth at resolution", async () => {
 		const runtime = tierRuntime();
 		const result = await runtime.resolveModel({ model: undefined, modelRegistry: registry(["anthropic"]), hasUI: false }, "observer");
@@ -355,6 +406,8 @@ describe("isRotatableError", () => {
 		expect(isRotatableError(SPEND_LIMIT)).toBe(true);
 		expect(isRotatableError("You're out of extra usage. Ask your workspace admin to add more")).toBe(true);
 		expect(isRotatableError("401 authentication_error: invalid x-api-key")).toBe(true);
+		expect(isRotatableError("observer stream ended with stopReason \"error\": Your authentication token has expired. Please try refreshing it.")).toBe(true);
+		expect(classifyWorkerError("Your authentication token has expired. Please try refreshing it.")).toBe("auth");
 		expect(isRotatableError("400 invalid_request_error: prompt is too long: 250000 tokens > 200000 maximum")).toBe(false);
 		expect(isRotatableError("observer stream ended with stopReason \"error\": fetch failed")).toBe(false);
 	});

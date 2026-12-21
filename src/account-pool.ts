@@ -199,6 +199,7 @@ const AUTH_PATTERNS = [
 	/no API key/i,
 	/OAuth/,
 	/refresh token/i,
+	/token has expired/i,
 ];
 
 /** True when a worker error means "this account cannot serve the call, try another one". */

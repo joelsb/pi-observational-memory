@@ -3,6 +3,12 @@ import { poolCandidates, readExhaustedLedger, readMultiPass, type StagePool } fr
 import { type Config, type ConfiguredModel, DEFAULTS, isTierModel, loadConfig, type MemoryStage, stageOverride } from "./config.js";
 import { debugLog } from "./debug-log.js";
 
+/** `pool` minus the candidate serving exactly `model` (same account and model id). */
+function withoutModel(pool: StagePool, model: { provider?: string; id?: string } | undefined): StagePool {
+	if (!model) return pool;
+	return { ...pool, candidates: pool.candidates.filter((candidate) => candidate.provider !== model.provider || candidate.id !== model.id) };
+}
+
 export type ResolveResult =
 	| {
 			ok: true;
@@ -182,9 +188,8 @@ export class Runtime {
 				? { ok: false, reason: `${primary.reason}; ${fallback.reason}` }
 				: primary;
 		}
-		const target = this.config.fallbackModel;
-		const provider = (fallback.model as { provider?: string }).provider ?? target?.provider ?? "unknown";
-		const id = (fallback.model as { id?: string }).id ?? target?.id ?? "unknown";
+		const provider = (fallback.model as { provider?: string }).provider ?? "unknown";
+		const id = (fallback.model as { id?: string }).id ?? "unknown";
 		if (ctx.hasUI && ctx.ui) {
 			ctx.ui.notify(
 				`Observational memory: primary model unavailable (${primary.reason}); using fallback ${provider}/${id}`,
@@ -202,13 +207,22 @@ export class Runtime {
 	 */
 	stagePool(stage: MemoryStage, now = Date.now()): StagePool | undefined {
 		const override = stageOverride(this.config, stage);
-		if (!isTierModel(override)) return undefined;
+		return isTierModel(override) ? this.tierPool(override.tier, now) : undefined;
+	}
+
+	/** The fallback's account pool when `fallbackModel` is a tier, otherwise undefined. */
+	fallbackPool(now = Date.now()): StagePool | undefined {
+		const target = this.config.fallbackModel;
+		return isTierModel(target) ? this.tierPool(target.tier, now) : undefined;
+	}
+
+	private tierPool(tier: string, now: number): StagePool | undefined {
 		const agentDir = this.agentDir ?? getAgentDir();
 		const multiPass = readMultiPass(agentDir);
 		if (!multiPass) return undefined;
 		return poolCandidates({
 			multiPass,
-			tier: override.tier,
+			tier,
 			chain: this.config.chain,
 			ledger: readExhaustedLedger(agentDir),
 			failedAt: this.accountFailedAt,
@@ -239,11 +253,18 @@ export class Runtime {
 	 * that account for {@link ACCOUNT_COOLDOWN_MS} and resolve the next one.
 	 * Writes nothing to disk; pi-multi-pass's files stay read-only.
 	 */
-	async rotateAccount(ctx: ResolveCtx, stage: MemoryStage, failedProvider: string): Promise<ResolveResult> {
+	async rotateAccount(
+		ctx: ResolveCtx,
+		stage: MemoryStage,
+		failedProvider: string,
+		fallback = false,
+		exclude?: { provider?: string; id?: string },
+	): Promise<ResolveResult> {
 		this.accountFailedAt.set(failedProvider, Date.now());
-		const pool = this.stagePool(stage);
-		if (!pool) return { ok: false, reason: `${stage} has no account pool` };
-		const next = await this.resolvePooled(ctx, pool);
+		const pool = fallback ? this.fallbackPool() : this.stagePool(stage);
+		if (!pool) return { ok: false, reason: `${fallback ? "fallback" : stage} has no account pool` };
+		const resolved = await this.resolvePooled(ctx, withoutModel(pool, exclude));
+		const next: ResolveResult = resolved.ok && fallback ? { ...resolved, fallbackUsed: true } : resolved;
 		debugLog("resolve.account_rotated", {
 			stage,
 			from: failedProvider,
@@ -290,9 +311,19 @@ export class Runtime {
 	 * Returns `ok: false` when unset, identical to the configured primary, absent
 	 * from the registry, or carrying no usable credentials.
 	 */
-	async resolveFallbackModel(ctx: ResolveCtx, stage?: MemoryStage): Promise<ResolveResult> {
+	async resolveFallbackModel(
+		ctx: ResolveCtx,
+		stage?: MemoryStage,
+		failed?: { provider?: string; id?: string },
+	): Promise<ResolveResult> {
 		const target = this.config.fallbackModel;
 		if (!target) return { ok: false, reason: "no fallback model configured" };
+		if (isTierModel(target)) {
+			const pool = this.fallbackPool();
+			if (!pool) return { ok: false, reason: `fallback tier ${target.tier} has no account pool` };
+			// Retrying the account and model that just failed is not a fallback.
+			return this.resolvePooled(ctx, withoutModel(pool, failed));
+		}
 		// Misconfiguration guard: a fallback identical to the effective primary would
 		// re-run the exact failure instead of adding a second chance. The effective
 		// primary is chosen exactly as `resolvePrimaryModel` chooses it.

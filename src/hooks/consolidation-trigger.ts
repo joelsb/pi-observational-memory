@@ -6,7 +6,7 @@ import { runReflector } from "../agents/reflector/agent.js";
 import { isRotatableError } from "../account-pool.js";
 import { createUsageAccumulator, type UsageSink, type WorkerUsage, workerFailureRecord, workerRunRecord } from "../agents/worker-usage.js";
 import { debugLog, withDebugLogContext } from "../debug-log.js";
-import { resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens, workerThinkingLevel as configWorkerThinkingLevel } from "../config.js";
+import { isTierModel, resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens, workerThinkingLevel as configWorkerThinkingLevel } from "../config.js";
 import type { ConsolidationPhase, ResolveCtx, ResolveResult, Runtime } from "../runtime.js";
 import { serializeSourceAddressedBranchEntries } from "../serialize.js";
 import {
@@ -180,10 +180,15 @@ function observerChunkContextWindow(runtime: Runtime, ctx: ConsolidationCtx, res
 	}
 	const fallback = runtime.config.fallbackModel;
 	if (!fallback) return primary;
-	const fallbackModel = ctx.modelRegistry.find?.(fallback.provider, fallback.id) as { contextWindow?: number } | undefined;
+	const fallbackTargets = isTierModel(fallback)
+		? typeof runtime.fallbackPool === "function" ? runtime.fallbackPool()?.candidates ?? [] : []
+		: [fallback];
+	let usableFallback: number | undefined;
+	for (const target of fallbackTargets) {
+		const window = (ctx.modelRegistry.find?.(target.provider, target.id) as { contextWindow?: number } | undefined)?.contextWindow;
+		if (typeof window === "number" && window > 0 && !(usableFallback !== undefined && usableFallback <= window)) usableFallback = window;
+	}
 	const usablePrimary = typeof primary === "number" && primary > 0 ? primary : undefined;
-	const fallbackWindow = fallbackModel?.contextWindow;
-	const usableFallback = typeof fallbackWindow === "number" && fallbackWindow > 0 ? fallbackWindow : undefined;
 	if (usablePrimary === undefined) return usableFallback;
 	if (usableFallback === undefined) return usablePrimary;
 	return Math.min(usablePrimary, usableFallback);
@@ -214,9 +219,9 @@ function workerFailureSink(pi: ExtensionAPI, runtime: Runtime, stage: Consolidat
 type ModelResolver = {
 	resolve: (stage: ConsolidationPhase) => Promise<ResolvedModel | undefined>;
 	/** Resolve the configured fallback, caching it for the rest of the pass. */
-	resolveFallback: (stage: ConsolidationPhase) => Promise<ResolvedModel | undefined>;
-	/** Skip a pooled account that just failed and resolve the stage's next account. */
-	rotate: (stage: ConsolidationPhase, failedProvider: string) => Promise<ResolvedModel | undefined>;
+	resolveFallback: (stage: ConsolidationPhase, failed?: { provider?: string; id?: string }) => Promise<ResolvedModel | undefined>;
+	/** Skip a pooled account that just failed and resolve the next account of the stage's pool, or the fallback's. */
+	rotate: (stage: ConsolidationPhase, failedProvider: string, fallback: boolean) => Promise<ResolvedModel | undefined>;
 };
 
 function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolver {
@@ -225,6 +230,9 @@ function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolv
 	// Once the fallback proves usable, keep it for the rest of the pass so later
 	// stages do not re-pay a known-broken primary.
 	let fallbackActive: ResolvedModel | undefined;
+	// The primary account and model whose failure started the fallback: a pooled
+	// fallback never rotates back onto it.
+	let fallbackExclude: { provider?: string; id?: string } | undefined;
 
 	const resolve = async (stage: ConsolidationPhase): Promise<ResolvedModel | undefined> => {
 		if (fallbackActive) {
@@ -253,7 +261,7 @@ function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolv
 		return undefined;
 	};
 
-	const resolveFallback = async (stage: ConsolidationPhase): Promise<ResolvedModel | undefined> => {
+	const resolveFallback = async (stage: ConsolidationPhase, failed?: { provider?: string; id?: string }): Promise<ResolvedModel | undefined> => {
 		if (fallbackActive) return fallbackActive;
 		const resolveFallbackModel = runtime.resolveFallbackModel;
 		if (typeof resolveFallbackModel !== "function") {
@@ -266,7 +274,8 @@ function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolv
 			hasUI: ctx.hasUI,
 			ui: ctx.ui,
 		};
-		const result = await resolveFallbackModel.call(runtime, resolvedCtx, stage);
+		fallbackExclude = failed;
+		const result = await resolveFallbackModel.call(runtime, resolvedCtx, stage, failed);
 		if (!result.ok) {
 			debugLog(`${stage}.fallback_unavailable`, { reason: result.reason });
 			return undefined;
@@ -280,20 +289,24 @@ function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolv
 		return resolved;
 	};
 
-	const rotate = async (stage: ConsolidationPhase, failedProvider: string): Promise<ResolvedModel | undefined> => {
+	const rotate = async (stage: ConsolidationPhase, failedProvider: string, fallback: boolean): Promise<ResolvedModel | undefined> => {
 		if (typeof runtime.rotateAccount !== "function") return undefined;
 		const result = await runtime.rotateAccount({
 			model: ctx.model,
 			modelRegistry: ctx.modelRegistry,
 			hasUI: ctx.hasUI,
 			ui: ctx.ui,
-		}, stage, failedProvider);
+		}, stage, failedProvider, fallback, fallback ? fallbackExclude : undefined);
 		if (!result.ok) {
 			debugLog(`${stage}.rotation_exhausted`, { reason: result.reason });
 			return undefined;
 		}
-		cached.set(stage, result);
-		return workerHeadersFor(ctx, result);
+		if (!fallback) {
+			cached.set(stage, result);
+			return workerHeadersFor(ctx, result);
+		}
+		fallbackActive = workerHeadersFor(ctx, { ...result, fallbackUsed: true });
+		return fallbackActive;
 	};
 
 	return { resolve, resolveFallback, rotate };
@@ -324,21 +337,23 @@ async function runStageWithFallback<T>(
 		const usage = createUsageAccumulator();
 		const value = await work(worker, usage.add);
 		const run: StageRun<T> = { value, worker, usage: usage.total() };
-		if (resolved.pooled === true) run.rotations = rotations;
+		if (resolved.pooled === true || worker.pooled === true) run.rotations = rotations;
 		return run;
 	};
+	// Attempt `start`, rotating to the next account of its pool (the stage's, or
+	// the fallback's when `start` is the fallback) on a rate-limit, quota or auth
+	// error. Throws the last error with `current` set to the account that raised it.
 	let current = resolved;
-	try {
+	const runRotating = async (start: ResolvedModel): Promise<StageRun<T>> => {
+		current = start;
 		for (;;) {
 			try {
 				return await attempt(current);
 			} catch (error) {
-				// Rate limit, quota or auth on a pooled account: the next account may
-				// serve the same call. Anything else falls through to the fallback.
 				const message = error instanceof Error ? error.message : String(error);
 				if (signal?.aborted || current.pooled !== true || !isRotatableError(message) || rotations >= MAX_ROTATIONS) throw error;
 				const failedProvider = (current.model as { provider?: string })?.provider ?? "unknown";
-				const next = await resolver.rotate(stage, failedProvider);
+				const next = await resolver.rotate(stage, failedProvider, current.fallbackUsed === true);
 				if (!next) throw error;
 				rotations += 1;
 				const nextProvider = (next.model as { provider?: string })?.provider;
@@ -353,11 +368,15 @@ async function runStageWithFallback<T>(
 				current = next;
 			}
 		}
+	};
+	try {
+		return await runRotating(resolved);
 	} catch (primaryError) {
 		// An aborted run (consolidateWhenIdle yielding to the session) is not a
 		// model failure: retrying with the fallback would defeat the abort.
 		if (signal?.aborted) throw primaryError;
-		const fallback = current.fallbackUsed === true ? undefined : await resolver.resolveFallback(stage);
+		const failedModel = current.model as { provider?: string; id?: string } | undefined;
+		const fallback = current.fallbackUsed === true ? undefined : await resolver.resolveFallback(stage, failedModel);
 		if (!fallback) {
 			onFailure(current, primaryError);
 			throw primaryError;
@@ -376,9 +395,9 @@ async function runStageWithFallback<T>(
 			);
 		}
 		try {
-			return await attempt(fallback);
+			return await runRotating(fallback);
 		} catch (fallbackError) {
-			if (!signal?.aborted) onFailure(fallback, fallbackError);
+			if (!signal?.aborted) onFailure(current, fallbackError);
 			throw fallbackError;
 		}
 	}
