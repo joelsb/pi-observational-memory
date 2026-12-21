@@ -117,7 +117,9 @@ describe("account pool rotation", () => {
 		// Ledger entries; failed attempts (`om.worker.failed`) go to `failures`.
 		const appended: { customType: string; data: any }[] = [];
 		const failures: any[] = [];
+		const busEvents: { channel: string; data: any }[] = [];
 		const pi = {
+			events: { emit: vi.fn((channel: string, data: unknown) => busEvents.push({ channel, data })) },
 			appendEntry: vi.fn((customType: string, data: unknown) => {
 				if (customType === "om.worker.failed") failures.push(data);
 				else appended.push({ customType, data });
@@ -130,7 +132,7 @@ describe("account pool rotation", () => {
 			modelRegistry: reg,
 			sessionManager: { getBranch: () => entries, getSessionId: () => "session-1" },
 		};
-		return { pi, ctx, appended, failures };
+		return { pi, ctx, appended, failures, busEvents };
 	}
 
 	it("rotates the observer to the next account in the same run on a spend-limit 429", async () => {
@@ -284,6 +286,21 @@ describe("account pool rotation", () => {
 			["anthropic", "429", "anthropic-2", null],
 		]);
 		expect(appended[0]!.data.worker).toMatchObject({ provider: "anthropic-2", model: "claude-sonnet-5-5", thinking: "medium" });
+	});
+
+	it("reports a rejected OAuth token on the event bus so pi-multi-pass forces a refresh", async () => {
+		const runtime = tierRuntime();
+		const obs = observation("abababababab", { sourceEntryIds: ["raw-1"], tokenCount: 4 });
+		mockAgents.runObserver.mockReset();
+		mockAgents.runObserver
+			.mockRejectedValueOnce(new ObserverStreamError("error", "Your authentication token has expired. Please try refreshing it."))
+			.mockRejectedValueOnce(new ObserverStreamError("error", SPEND_LIMIT))
+			.mockResolvedValueOnce([obs]);
+		const { pi, ctx, busEvents } = pipelineCtx();
+
+		await runConsolidationPipeline(pi as any, runtime, ctx as any);
+
+		expect(busEvents).toEqual([{ channel: "multi-pass:access-token-rejected", data: { provider: "anthropic" } }]);
 	});
 
 	it("skips accounts with no usable auth at resolution", async () => {

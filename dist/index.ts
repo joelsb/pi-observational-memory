@@ -3085,6 +3085,9 @@ function workerRecord(runtime, stage, run) {
 function workerFailureSink(pi, runtime, stage) {
   return (worker, error, next) => {
     appendEntry(pi, OM_WORKER_FAILED, workerFailureRecord(stage, worker.model, workerThinkingLevel2(runtime, stage, worker), error, next));
+    const provider = worker.model?.provider;
+    const message = error instanceof Error ? error.message : String(error);
+    if (provider && classifyWorkerError(message) === "auth") pi.events?.emit?.("multi-pass:access-token-rejected", { provider });
   };
 }
 function makeModelResolver(runtime, ctx) {

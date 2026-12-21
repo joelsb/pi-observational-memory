@@ -3,7 +3,7 @@ import { runDropper } from "../agents/dropper/agent.js";
 import { observationPoolMetrics } from "../agents/dropper/pool.js";
 import { ObserverStreamError, runObserver } from "../agents/observer/agent.js";
 import { runReflector } from "../agents/reflector/agent.js";
-import { isRotatableError } from "../account-pool.js";
+import { classifyWorkerError, isRotatableError } from "../account-pool.js";
 import { createUsageAccumulator, type UsageSink, type WorkerUsage, workerFailureRecord, workerRunRecord } from "../agents/worker-usage.js";
 import { debugLog, withDebugLogContext } from "../debug-log.js";
 import { isTierModel, resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens, workerThinkingLevel as configWorkerThinkingLevel } from "../config.js";
@@ -213,6 +213,11 @@ type FailureSink = (worker: ResolvedModel, error: unknown, next?: { rotatedTo?: 
 function workerFailureSink(pi: ExtensionAPI, runtime: Runtime, stage: ConsolidationPhase): FailureSink {
 	return (worker, error, next) => {
 		appendEntry(pi, OM_WORKER_FAILED, workerFailureRecord(stage, worker.model, workerThinkingLevel(runtime, stage, worker), error, next));
+		// pi refreshes an OAuth token only on its local expiry; pi-multi-pass, which
+		// owns the accounts, forces a refresh when told the provider rejected it.
+		const provider = (worker.model as { provider?: string } | undefined)?.provider;
+		const message = error instanceof Error ? error.message : String(error);
+		if (provider && classifyWorkerError(message) === "auth") pi.events?.emit?.("multi-pass:access-token-rejected", { provider });
 	};
 }
 
