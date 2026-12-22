@@ -11,6 +11,7 @@ import { estimateStringTokens } from "../tokens.js";
 import { debugLog, withDebugLogContext, type DebugLogContext } from "../debug-log.js";
 import type { Runtime } from "../runtime.js";
 import { catchUpObserver } from "./compaction-catch-up.js";
+import { renderCutOffUserRequest } from "./current-user-request.js";
 import {
 	OM_OBSERVATIONS_RECORDED,
 	buildCompactionProjection,
@@ -215,8 +216,11 @@ async function handleCompaction(pi: ExtensionAPI, event: SessionBeforeCompactEve
 			resolution.cut.foldThroughEntryId,
 			{ observationsPoolMaxTokens: observationsPoolMaxTokens(runtime) },
 		);
-		const rendered = renderSummaryWithBudget(projection.reflections, projection.observations, { maxTokens: summaryMaxTokens });
-		summary = rendered.text;
+		const request = renderCutOffUserRequest(entries, resolution.cut.firstKeptEntryId, summaryMaxTokens);
+		// At least 1: the renderer treats a zero budget as unlimited.
+		const recordsMaxTokens = Math.max(1, summaryMaxTokens - estimateStringTokens(request));
+		const rendered = renderSummaryWithBudget(projection.reflections, projection.observations, { maxTokens: recordsMaxTokens });
+		summary = rendered.text && request ? `${rendered.text}\n\n${request}` : rendered.text;
 		// A summary that kept no record would replace older context with only
 		// instructions and an omission notice. Decline instead, so Pi's native
 		// summarizer preserves the facts.

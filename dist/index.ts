@@ -2030,7 +2030,7 @@ async function runObserver(args) {
     }
   };
   const now = nowTimestamp();
-  const userText = `CURRENT REFLECTIONS:
+  const userText2 = `CURRENT REFLECTIONS:
 ${joinOrEmpty(priorReflections)}
 
 CURRENT OBSERVATIONS:
@@ -2045,7 +2045,7 @@ ${conversation}`;
   const prompts = [
     {
       role: "user",
-      content: [{ type: "text", text: userText }],
+      content: [{ type: "text", text: userText2 }],
       timestamp: Date.now()
     }
   ];
@@ -2179,6 +2179,48 @@ async function catchUpObserver(args) {
   return result;
 }
 
+// src/hooks/current-user-request.ts
+var HEADING = `## Current user request
+
+The user's latest message, sent before the entries kept in context. It is the request those entries work on. Quoted word for word to the end of this summary:`;
+var MAX_REQUEST_CHARS = 1e4;
+var MAX_BUDGET_SHARE = 0.25;
+var CHARS_PER_TOKEN = 4;
+function userText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.map((block) => {
+    if (block?.type === "image") return "[image]";
+    return block?.type === "text" && typeof block.text === "string" ? block.text : "";
+  }).filter(Boolean).join("\n");
+}
+function trimMiddle(text, maxChars) {
+  if (text.length <= maxChars) return text;
+  const half = Math.floor(maxChars / 2);
+  const head = text.slice(0, half).replace(/[\uD800-\uDBFF]$/, "");
+  const tail = text.slice(text.length - half).replace(/^[\uDC00-\uDFFF]/, "");
+  const cut = text.length - head.length - tail.length;
+  return `${head}
+
+[... ${cut} characters cut from the middle of this message ...]
+
+${tail}`;
+}
+function renderCutOffUserRequest(entries, firstKeptEntryId, summaryMaxTokens) {
+  const maxChars = Math.min(MAX_REQUEST_CHARS, Math.floor(summaryMaxTokens * CHARS_PER_TOKEN * MAX_BUDGET_SHARE));
+  const cutIndex = entryIndexForId(entries, firstKeptEntryId);
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const message = entries[i].message;
+    if (entries[i].type !== "message" || message?.role !== "user") continue;
+    const text = userText(message.content);
+    if (!text.trim()) continue;
+    return i < cutIndex ? `${HEADING}
+
+${trimMiddle(text, maxChars)}` : "";
+  }
+  return "";
+}
+
 // src/hooks/compaction-hook.ts
 var DEFAULT_OBSERVATIONS_POOL_MAX_TOKENS = 2e4;
 function observationsPoolMaxTokens(runtime) {
@@ -2290,8 +2332,12 @@ async function handleCompaction(pi, event, ctx, runtime) {
       resolution.cut.foldThroughEntryId,
       { observationsPoolMaxTokens: observationsPoolMaxTokens(runtime) }
     );
-    const rendered = renderSummaryWithBudget(projection.reflections, projection.observations, { maxTokens: summaryMaxTokens });
-    summary = rendered.text;
+    const request = renderCutOffUserRequest(entries, resolution.cut.firstKeptEntryId, summaryMaxTokens);
+    const recordsMaxTokens = Math.max(1, summaryMaxTokens - estimateStringTokens(request));
+    const rendered = renderSummaryWithBudget(projection.reflections, projection.observations, { maxTokens: recordsMaxTokens });
+    summary = rendered.text && request ? `${rendered.text}
+
+${request}` : rendered.text;
     const hadRecords = projection.reflections.length + projection.observations.length > 0;
     if (hadRecords && rendered.reflections.length + rendered.observations.length === 0) {
       debugLog("compaction.summary_budget_empty", {
@@ -2672,7 +2718,7 @@ async function runDropper(args) {
     }
   };
   const fullnessPercent = Math.round(fullness * 100);
-  const userText = `CURRENT REFLECTIONS:
+  const userText2 = `CURRENT REFLECTIONS:
 ${joinOrEmpty2(reflections.map(reflectionToSummaryLine))}
 
 CURRENT OBSERVATIONS:
@@ -2681,7 +2727,7 @@ ${joinOrEmpty2(observations.map((observation) => observationToDropperLine(observ
 Active observation pool: ~${observationTokens.toLocaleString()} tokens; target: ~${targetTokens.toLocaleString()} tokens; fullness against target: ~${fullnessPercent.toLocaleString()}%; over target by ~${tokensOverTarget.toLocaleString()} tokens.
 Maximum drops allowed this run: ${maxDropsAllowed.toLocaleString()} observation${maxDropsAllowed === 1 ? "" : "s"}. This maximum is sized to move the active pool toward the target if every proposed drop is clearly safe.
 This maximum is a hard upper bound, not a target. Drop fewer or none if fewer observations are clearly safe.`;
-  const prompts = [{ role: "user", content: [{ type: "text", text: userText }], timestamp: Date.now() }];
+  const prompts = [{ role: "user", content: [{ type: "text", text: userText2 }], timestamp: Date.now() }];
   const context = {
     messages: [{ role: "system", content: DROPPER_SYSTEM, timestamp: Date.now() }],
     tools: [dropObservations]
@@ -2950,14 +2996,14 @@ async function runReflector(args) {
       };
     }
   };
-  const userText = `CURRENT REFLECTIONS:
+  const userText2 = `CURRENT REFLECTIONS:
 ${joinOrEmpty3(reflections.map(reflectionToSummaryLine))}
 
 CURRENT OBSERVATIONS:
 ${joinOrEmpty3(observations.map((observation) => observationToReflectorLine(observation, coverageTierForObservation(observation, coverageById))))}
 
 Crystallize any missing durable facts or patterns into new reflections. If nothing is stable enough, do not call the tool.`;
-  const prompts = [{ role: "user", content: [{ type: "text", text: userText }], timestamp: Date.now() }];
+  const prompts = [{ role: "user", content: [{ type: "text", text: userText2 }], timestamp: Date.now() }];
   const context = {
     messages: [{ role: "system", content: REFLECTOR_SYSTEM, timestamp: Date.now() }],
     tools: [recordReflections]
