@@ -95,6 +95,7 @@ var DEFAULTS = {
   agentMaxTokens: 32e3,
   compactionCatchUpMaxChunks: 2,
   consolidateWhenIdle: false,
+  workerPromptCacheKey: false,
   showWorkerNotifications: true,
   passive: false,
   debugLog: false,
@@ -246,6 +247,7 @@ function normalizeSettingsConfig(value) {
   const ratio = validRatioOrUndefined(value.compactAfterTokensRatio);
   if (ratio !== void 0) normalized.compactAfterTokensRatio = ratio;
   if (typeof value.consolidateWhenIdle === "boolean") normalized.consolidateWhenIdle = value.consolidateWhenIdle;
+  if (typeof value.workerPromptCacheKey === "boolean") normalized.workerPromptCacheKey = value.workerPromptCacheKey;
   if (typeof value.showWorkerNotifications === "boolean") normalized.showWorkerNotifications = value.showWorkerNotifications;
   if (typeof value.passive === "boolean") normalized.passive = value.passive;
   if (typeof value.debugLog === "boolean") normalized.debugLog = value.debugLog;
@@ -2141,7 +2143,7 @@ async function catchUpObserver(args) {
         apiKey: resolved.apiKey,
         headers: resolved.headers,
         env: resolved.env,
-        sessionId: ctx.sessionManager.getSessionId?.(),
+        sessionId: runtime.config.workerPromptCacheKey ? ctx.sessionManager.getSessionId?.() : void 0,
         priorReflections: memory.reflections.map(reflectionToSummaryLine),
         priorObservations: memory.observations.map(observationToSummaryLine),
         chunk,
@@ -3433,7 +3435,7 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
       apiKey: worker.apiKey,
       headers: worker.headers,
       env: worker.env,
-      sessionId: debugSessionMetadata(ctx).sessionId,
+      sessionId: runtime.config.workerPromptCacheKey ? debugSessionMetadata(ctx).sessionId : void 0,
       priorReflections,
       priorObservations,
       chunk,
@@ -3514,7 +3516,7 @@ async function runReflectorStage(pi, runtime, ctx, resolver) {
       apiKey: worker.apiKey,
       headers: worker.headers,
       env: worker.env,
-      sessionId: debugSessionMetadata(ctx).sessionId,
+      sessionId: runtime.config.workerPromptCacheKey ? debugSessionMetadata(ctx).sessionId : void 0,
       reflections: reflectorMemory.reflections,
       observations: reflectorMemory.observations,
       maxTurns: runtime.config.agentMaxTurns,
@@ -3596,7 +3598,7 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
       apiKey: worker.apiKey,
       headers: worker.headers,
       env: worker.env,
-      sessionId: debugSessionMetadata(ctx).sessionId,
+      sessionId: runtime.config.workerPromptCacheKey ? debugSessionMetadata(ctx).sessionId : void 0,
       reflections: dropperMemory.reflections,
       observations: dropperMemory.observations,
       targetTokens: runtime.config.observationsPoolTargetTokens,

@@ -55,6 +55,7 @@ function setup(args: {
 	appendEntryReturnsId?: boolean;
 	sessionId?: string;
 	consolidateWhenIdle?: boolean;
+	workerPromptCacheKey?: boolean;
 	afterIdleConsolidation?: (ctx: unknown) => void;
 }) {
 	let entries = [...args.entries];
@@ -77,6 +78,7 @@ function setup(args: {
 			showWorkerNotifications: args.showWorkerNotifications ?? true,
 			passive: args.passive ?? false,
 			consolidateWhenIdle: args.consolidateWhenIdle ?? false,
+			workerPromptCacheKey: args.workerPromptCacheKey ?? false,
 			debugLog: false,
 			observeAfterTokens: args.observeAfterTokens ?? 1,
 			reflectAfterTokens: args.reflectAfterTokens ?? 1,
@@ -646,7 +648,7 @@ describe("V3 consolidation trigger", () => {
 		expect(pi.appendEntry.mock.calls[1]).toEqual([OM_OBSERVATIONS_DROPPED, { observationIds: ["aaaaaaaaaaaa"], coversUpToId: "raw-1", worker: expect.any(Object) }]);
 	});
 
-	it("passes the session id to every stage for its cache key", async () => {
+	it.each([[true, "session-x"], [false, undefined]])("with workerPromptCacheKey %s passes session id %s to every stage", async (workerPromptCacheKey, sessionId) => {
 		mockAgents.runObserver.mockResolvedValueOnce([observation("dddddddddddd", { sourceEntryIds: ["raw-2"], tokenCount: 4 })]);
 		mockAgents.runReflector.mockResolvedValueOnce([reflection("ffffffffffff", ["aaaaaaaaaaaa"])]);
 		const entries = [
@@ -654,13 +656,13 @@ describe("V3 consolidation trigger", () => {
 			observationsRecordedEntry("om-obs", { observations: [obsA], coversUpToId: "raw-1" }),
 			textCustomMessage("raw-2", "bbbbbbbb"),
 		];
-		const { fire, runLaunchedWork } = setup({ entries, observationsPoolTargetTokens: 5, sessionId: "session-x" });
+		const { fire, runLaunchedWork } = setup({ entries, observationsPoolTargetTokens: 5, sessionId: "session-x", workerPromptCacheKey });
 
 		fire();
 		await runLaunchedWork();
 
 		for (const run of [mockAgents.runObserver, mockAgents.runReflector, mockAgents.runDropper]) {
-			expect(run).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "session-x" }));
+			expect(run).toHaveBeenCalledWith(expect.objectContaining({ sessionId }));
 		}
 	});
 

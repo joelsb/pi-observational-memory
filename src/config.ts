@@ -111,6 +111,8 @@ export interface Config {
 	 * the session's own requests.
 	 */
 	consolidateWhenIdle: boolean;
+	/** Send OpenAI Codex a prompt cache key per session and worker stage. */
+	workerPromptCacheKey: boolean;
 	/**
 	 * Optional model the memory workers fall back to.
 	 *
@@ -154,6 +156,7 @@ export const DEFAULTS: Config = {
 	agentMaxTokens: 32_000,
 	compactionCatchUpMaxChunks: 2,
 	consolidateWhenIdle: false,
+	workerPromptCacheKey: false,
 	showWorkerNotifications: true,
 	passive: false,
 	debugLog: false,
@@ -418,6 +421,7 @@ function normalizeSettingsConfig(value: Record<string, unknown>): Partial<Config
 	const ratio = validRatioOrUndefined(value.compactAfterTokensRatio);
 	if (ratio !== undefined) normalized.compactAfterTokensRatio = ratio;
 	if (typeof value.consolidateWhenIdle === "boolean") normalized.consolidateWhenIdle = value.consolidateWhenIdle;
+	if (typeof value.workerPromptCacheKey === "boolean") normalized.workerPromptCacheKey = value.workerPromptCacheKey;
 	if (typeof value.showWorkerNotifications === "boolean") normalized.showWorkerNotifications = value.showWorkerNotifications;
 	if (typeof value.passive === "boolean") normalized.passive = value.passive;
 	if (typeof value.debugLog === "boolean") normalized.debugLog = value.debugLog;

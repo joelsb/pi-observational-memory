@@ -47,12 +47,20 @@ describe("V3 config", () => {
 			agentMaxTokens: 32000,
 			compactionCatchUpMaxChunks: 2,
 			consolidateWhenIdle: false,
+			workerPromptCacheKey: false,
 			showWorkerNotifications: true,
 			passive: false,
 			debugLog: false,
 			piAutoCompactionEnabled: true,
 		});
 		expect(loadConfig(cwd, {})).toEqual(DEFAULTS);
+	});
+
+	it("reads workerPromptCacheKey and ignores a non-boolean", () => {
+		writeJson(join(agentDir, "settings.json"), { "observational-memory": { workerPromptCacheKey: true } });
+		expect(loadConfig(cwd, {}).workerPromptCacheKey).toBe(true);
+		writeJson(join(agentDir, "settings.json"), { "observational-memory": { workerPromptCacheKey: "yes" } });
+		expect(loadConfig(cwd, {}).workerPromptCacheKey).toBe(false);
 	});
 
 	it("merges global, project, and env V3 settings in order", () => {

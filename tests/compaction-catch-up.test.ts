@@ -77,6 +77,7 @@ function setup(args: {
 		config: {
 			observationsPoolMaxTokens: 20_000,
 			compactionCatchUpMaxChunks: args.maxChunks ?? 2,
+			workerPromptCacheKey: true,
 			observerChunkMaxTokens: args.observerChunkMaxTokens,
 			agentMaxTurns: 4,
 			agentMaxTokens: 8192,

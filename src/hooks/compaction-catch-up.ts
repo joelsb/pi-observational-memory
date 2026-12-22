@@ -100,7 +100,7 @@ export async function catchUpObserver(args: CatchUpArgs): Promise<CatchUpResult>
 				apiKey: resolved.apiKey,
 				headers: resolved.headers,
 				env: resolved.env,
-				sessionId: ctx.sessionManager.getSessionId?.(),
+				sessionId: runtime.config.workerPromptCacheKey ? ctx.sessionManager.getSessionId?.() : undefined,
 				priorReflections: memory.reflections.map(reflectionToSummaryLine),
 				priorObservations: memory.observations.map(observationToSummaryLine),
 				chunk,
