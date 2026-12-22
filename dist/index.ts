@@ -1571,6 +1571,20 @@ function workerRunRecord(stage, model, thinking, usage) {
   };
 }
 
+// src/agents/worker-cache.ts
+import { cleanupSessionResources } from "@earendil-works/pi-ai";
+var WORKER_STAGES = ["observer", "reflector", "dropper"];
+function workerCacheKey(stage, sessionId) {
+  return `om-${stage}-${sessionId}`;
+}
+function workerCacheOptions(model, stage, sessionId) {
+  return sessionId && model.api === "openai-codex-responses" ? { sessionId: workerCacheKey(stage, sessionId) } : {};
+}
+function closeWorkerConnections(sessionId) {
+  if (!sessionId) return;
+  for (const stage of WORKER_STAGES) cleanupSessionResources(workerCacheKey(stage, sessionId));
+}
+
 // src/agents/worker-stream.ts
 import { streamSimple as compatStreamSimple } from "@earendil-works/pi-ai/compat";
 function resolveWorkerStreamSimple(model, modelRegistry, override) {
@@ -2046,6 +2060,7 @@ ${conversation}`;
     apiKey,
     headers,
     env,
+    ...workerCacheOptions(model, "observer", args.sessionId),
     maxTokens: boundedMaxTokens(model, args.maxOutputTokens ?? AGENT_LOOP_MAX_TOKENS),
     convertToLlm: (msgs) => msgs,
     toolExecution: "sequential",
@@ -2126,6 +2141,7 @@ async function catchUpObserver(args) {
         apiKey: resolved.apiKey,
         headers: resolved.headers,
         env: resolved.env,
+        sessionId: ctx.sessionManager.getSessionId?.(),
         priorReflections: memory.reflections.map(reflectionToSummaryLine),
         priorObservations: memory.observations.map(observationToSummaryLine),
         chunk,
@@ -2677,6 +2693,7 @@ This maximum is a hard upper bound, not a target. Drop fewer or none if fewer ob
     apiKey,
     headers,
     env,
+    ...workerCacheOptions(model, "dropper", args.sessionId),
     maxTokens: boundedMaxTokens(model, args.maxOutputTokens ?? AGENT_LOOP_MAX_TOKENS),
     convertToLlm: (msgs) => msgs,
     toolExecution: "sequential",
@@ -2952,6 +2969,7 @@ Crystallize any missing durable facts or patterns into new reflections. If nothi
     apiKey,
     headers,
     env,
+    ...workerCacheOptions(model, "reflector", args.sessionId),
     maxTokens: boundedMaxTokens(model, args.maxOutputTokens ?? AGENT_LOOP_MAX_TOKENS),
     convertToLlm: (msgs) => msgs,
     toolExecution: "sequential",
@@ -3267,6 +3285,9 @@ function registerConsolidationTrigger(pi, runtime, hooks = {}) {
     }
     void launched.finally(() => hooks.afterIdleConsolidation?.(ctx));
   });
+  pi.on("session_shutdown", (_event, ctx) => {
+    closeWorkerConnections(debugSessionMetadata(ctx).sessionId);
+  });
 }
 function debugSessionMetadata(ctx) {
   try {
@@ -3412,6 +3433,7 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
       apiKey: worker.apiKey,
       headers: worker.headers,
       env: worker.env,
+      sessionId: debugSessionMetadata(ctx).sessionId,
       priorReflections,
       priorObservations,
       chunk,
@@ -3492,6 +3514,7 @@ async function runReflectorStage(pi, runtime, ctx, resolver) {
       apiKey: worker.apiKey,
       headers: worker.headers,
       env: worker.env,
+      sessionId: debugSessionMetadata(ctx).sessionId,
       reflections: reflectorMemory.reflections,
       observations: reflectorMemory.observations,
       maxTurns: runtime.config.agentMaxTurns,
@@ -3573,6 +3596,7 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
       apiKey: worker.apiKey,
       headers: worker.headers,
       env: worker.env,
+      sessionId: debugSessionMetadata(ctx).sessionId,
       reflections: dropperMemory.reflections,
       observations: dropperMemory.observations,
       targetTokens: runtime.config.observationsPoolTargetTokens,

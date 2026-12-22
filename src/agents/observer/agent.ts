@@ -5,6 +5,7 @@ import type { Static } from "typebox";
 import { hashId } from "../../ids.js";
 import { logAgentStreamError } from "../stream-errors.js";
 import { reportEventUsage, type UsageSink } from "../worker-usage.js";
+import { workerCacheOptions } from "../worker-cache.js";
 import { resolveWorkerStreamSimple, type StreamableModelRegistry, type WorkerStreamSimple } from "../worker-stream.js";
 import { AGENT_LOOP_MAX_TOKENS, boundedMaxTokens } from "../../model-budget.js";
 import { OBSERVER_SYSTEM } from "./prompts.js";
@@ -31,6 +32,8 @@ interface RunObserverArgs {
 	onUsage?: UsageSink;
 	modelRegistry?: StreamableModelRegistry;
 	streamSimple?: WorkerStreamSimple;
+	/** Session the worker runs for; keys the provider prompt cache. */
+	sessionId?: string;
 }
 
 const RelevanceSchema = Type.Union([
@@ -203,6 +206,7 @@ ${conversation}`;
 		apiKey,
 		headers,
 		env,
+		...workerCacheOptions(model, "observer", args.sessionId),
 		maxTokens: boundedMaxTokens(model, args.maxOutputTokens ?? AGENT_LOOP_MAX_TOKENS),
 		convertToLlm: (msgs) => msgs as Message[],
 		toolExecution: "sequential",

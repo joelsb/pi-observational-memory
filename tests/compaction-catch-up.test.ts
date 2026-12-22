@@ -98,7 +98,7 @@ function setup(args: {
 		ui: { notify: vi.fn() },
 		model: { contextWindow: 65536 },
 		modelRegistry: {},
-		sessionManager: { getBranch: vi.fn(() => entries) },
+		sessionManager: { getBranch: vi.fn(() => entries), getSessionId: () => "session-x" },
 	};
 	const run = (firstKeptEntryId: string) => handler!({
 		preparation: { firstKeptEntryId, tokensBefore: 123 },
@@ -127,6 +127,7 @@ describe("compaction hook synchronous catch-up", () => {
 		expect(mockAgents.runObserver).toHaveBeenCalledWith(expect.objectContaining({
 			allowedSourceEntryIds: ["t1", "a2"],
 			maxOutputTokens: 8192,
+			sessionId: "session-x",
 			thinkingLevel: "off",
 		}));
 		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, { observations: [gapObs], coversUpToId: "a2", worker: expect.any(Object) });

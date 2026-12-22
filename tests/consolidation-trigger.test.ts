@@ -646,6 +646,24 @@ describe("V3 consolidation trigger", () => {
 		expect(pi.appendEntry.mock.calls[1]).toEqual([OM_OBSERVATIONS_DROPPED, { observationIds: ["aaaaaaaaaaaa"], coversUpToId: "raw-1", worker: expect.any(Object) }]);
 	});
 
+	it("passes the session id to every stage for its cache key", async () => {
+		mockAgents.runObserver.mockResolvedValueOnce([observation("dddddddddddd", { sourceEntryIds: ["raw-2"], tokenCount: 4 })]);
+		mockAgents.runReflector.mockResolvedValueOnce([reflection("ffffffffffff", ["aaaaaaaaaaaa"])]);
+		const entries = [
+			textCustomMessage("raw-1", "aaaaaaaa"),
+			observationsRecordedEntry("om-obs", { observations: [obsA], coversUpToId: "raw-1" }),
+			textCustomMessage("raw-2", "bbbbbbbb"),
+		];
+		const { fire, runLaunchedWork } = setup({ entries, observationsPoolTargetTokens: 5, sessionId: "session-x" });
+
+		fire();
+		await runLaunchedWork();
+
+		for (const run of [mockAgents.runObserver, mockAgents.runReflector, mockAgents.runDropper]) {
+			expect(run).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "session-x" }));
+		}
+	});
+
 	it("resolves each stage's own model and thinking level", async () => {
 		const newObs = observation("dddddddddddd", { sourceEntryIds: ["raw-2"], tokenCount: 4 });
 		const newRef = reflection("ffffffffffff", ["aaaaaaaaaaaa"]);

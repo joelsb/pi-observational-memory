@@ -6,6 +6,7 @@ import { debugLog } from "../../debug-log.js";
 import { hashId } from "../../ids.js";
 import { logAgentStreamError } from "../stream-errors.js";
 import { reportEventUsage, type UsageSink } from "../worker-usage.js";
+import { workerCacheOptions } from "../worker-cache.js";
 import { resolveWorkerStreamSimple, type StreamableModelRegistry, type WorkerStreamSimple } from "../worker-stream.js";
 import { AGENT_LOOP_MAX_TOKENS, boundedMaxTokens } from "../../model-budget.js";
 import { truncateRecordContent } from "../../serialize.js";
@@ -46,6 +47,8 @@ interface RunReflectorArgs {
 	onUsage?: UsageSink;
 	modelRegistry?: StreamableModelRegistry;
 	streamSimple?: WorkerStreamSimple;
+	/** Session the worker runs for; keys the provider prompt cache. */
+	sessionId?: string;
 }
 
 const RecordReflectionsSchema = Type.Object({
@@ -197,6 +200,7 @@ export async function runReflector(args: RunReflectorArgs): Promise<Reflection[]
 		apiKey,
 		headers,
 		env,
+		...workerCacheOptions(model, "reflector", args.sessionId),
 		maxTokens: boundedMaxTokens(model, args.maxOutputTokens ?? AGENT_LOOP_MAX_TOKENS),
 		convertToLlm: (msgs) => msgs as Message[],
 		toolExecution: "sequential",

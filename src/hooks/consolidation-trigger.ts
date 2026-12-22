@@ -4,6 +4,7 @@ import { observationPoolMetrics } from "../agents/dropper/pool.js";
 import { ObserverStreamError, runObserver } from "../agents/observer/agent.js";
 import { runReflector } from "../agents/reflector/agent.js";
 import { classifyWorkerError, isRotatableError } from "../account-pool.js";
+import { closeWorkerConnections } from "../agents/worker-cache.js";
 import { createUsageAccumulator, type UsageSink, type WorkerUsage, workerFailureRecord, workerRunRecord } from "../agents/worker-usage.js";
 import { debugLog, withDebugLogContext } from "../debug-log.js";
 import { isTierModel, resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens, workerThinkingLevel as configWorkerThinkingLevel } from "../config.js";
@@ -453,6 +454,9 @@ export function registerConsolidationTrigger(pi: ExtensionAPI, runtime: Runtime,
 		}
 		void launched.finally(() => hooks.afterIdleConsolidation?.(ctx));
 	});
+	pi.on("session_shutdown", (_event: unknown, ctx: ConsolidationCtx) => {
+		closeWorkerConnections(debugSessionMetadata(ctx).sessionId);
+	});
 }
 
 function debugSessionMetadata(ctx: ConsolidationCtx): { sessionId?: string; sessionFile?: string } {
@@ -643,6 +647,7 @@ async function runObserverStage(
 			apiKey: worker.apiKey,
 			headers: worker.headers,
 			env: worker.env,
+			sessionId: debugSessionMetadata(ctx).sessionId,
 			priorReflections,
 			priorObservations,
 			chunk,
@@ -737,6 +742,7 @@ async function runReflectorStage(
 			apiKey: worker.apiKey,
 			headers: worker.headers,
 			env: worker.env,
+			sessionId: debugSessionMetadata(ctx).sessionId,
 			reflections: reflectorMemory.reflections,
 			observations: reflectorMemory.observations,
 			maxTurns: runtime.config.agentMaxTurns,
@@ -832,6 +838,7 @@ async function runDropperStage(
 			apiKey: worker.apiKey,
 			headers: worker.headers,
 			env: worker.env,
+			sessionId: debugSessionMetadata(ctx).sessionId,
 			reflections: dropperMemory.reflections,
 			observations: dropperMemory.observations,
 			targetTokens: runtime.config.observationsPoolTargetTokens,
