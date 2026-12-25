@@ -77,7 +77,7 @@ function observationPoolMetrics(observations, targetTokens) {
 }
 
 // src/config.ts
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 function isTierModel(value) {
@@ -271,31 +271,27 @@ function readEnvConfig(env = process.env) {
   if (["0", "false", "no", "off"].includes(passive)) return { passive: false };
   return {};
 }
-function readPiCompactionEnabled(path) {
-  if (!existsSync(path)) return void 0;
+function readSettings(path, lastGood) {
   try {
     const raw = JSON.parse(readFileSync(path, "utf-8"));
-    const compaction = raw.compaction;
-    return isRecord(compaction) && typeof compaction.enabled === "boolean" ? compaction.enabled : void 0;
+    if (isRecord(raw)) lastGood.set(path, raw);
   } catch {
-    return void 0;
   }
+  return lastGood.get(path) ?? {};
 }
-function readNamespacedConfig(path) {
-  if (!existsSync(path)) return {};
-  try {
-    const raw = JSON.parse(readFileSync(path, "utf-8"));
-    const nested = raw[SETTINGS_KEY];
-    return isRecord(nested) ? normalizeSettingsConfig(nested) : {};
-  } catch {
-    return {};
-  }
+function piCompactionEnabled(settings) {
+  const compaction = settings.compaction;
+  return isRecord(compaction) && typeof compaction.enabled === "boolean" ? compaction.enabled : void 0;
 }
-function loadConfig(cwd, env = process.env) {
-  const globalPath = join(getAgentDir(), "settings.json");
-  const projectPath = join(cwd, ".pi", "settings.json");
-  const globalConfig = readNamespacedConfig(globalPath);
-  const projectConfig = readNamespacedConfig(projectPath);
+function namespacedConfig(settings) {
+  const nested = settings[SETTINGS_KEY];
+  return isRecord(nested) ? normalizeSettingsConfig(nested) : {};
+}
+function loadConfig(cwd, env = process.env, lastGood = /* @__PURE__ */ new Map()) {
+  const globalSettings = readSettings(join(getAgentDir(), "settings.json"), lastGood);
+  const projectSettings = readSettings(join(cwd, ".pi", "settings.json"), lastGood);
+  const globalConfig = namespacedConfig(globalSettings);
+  const projectConfig = namespacedConfig(projectSettings);
   const envConfig = readEnvConfig(env);
   const merged = {
     ...DEFAULTS,
@@ -308,7 +304,7 @@ function loadConfig(cwd, env = process.env) {
     merged.observationsPoolTargetTokens,
     merged.observationsPoolMaxTokens
   ) ?? derivedObservationPoolTarget(merged.observationsPoolMaxTokens);
-  const piAutoCompactionEnabled = readPiCompactionEnabled(projectPath) ?? readPiCompactionEnabled(globalPath) ?? DEFAULTS.piAutoCompactionEnabled;
+  const piAutoCompactionEnabled = piCompactionEnabled(projectSettings) ?? piCompactionEnabled(globalSettings) ?? DEFAULTS.piAutoCompactionEnabled;
   return {
     ...merged,
     observationsPoolTargetTokens: target,
@@ -1319,7 +1315,7 @@ import {
 
 // src/debug-log.ts
 import { AsyncLocalStorage } from "node:async_hooks";
-import { existsSync as existsSync2, mkdirSync, renameSync, statSync, unlinkSync, appendFileSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, statSync, unlinkSync, appendFileSync } from "node:fs";
 import { dirname, join as join2 } from "node:path";
 import { getAgentDir as getAgentDir2 } from "@earendil-works/pi-coding-agent";
 var DEBUG_LOG_MAX_BYTES = 10 * 1024 * 1024;
@@ -1363,10 +1359,10 @@ function debugLog(event, data = {}) {
   }
 }
 function rotateIfNeeded(path) {
-  if (!existsSync2(path)) return;
+  if (!existsSync(path)) return;
   if (statSync(path).size < DEBUG_LOG_MAX_BYTES) return;
   const backupPath = `${path}.1`;
-  if (existsSync2(backupPath)) unlinkSync(backupPath);
+  if (existsSync(backupPath)) unlinkSync(backupPath);
   renameSync(path, backupPath);
 }
 
@@ -2418,9 +2414,9 @@ function registerCompactionHook(pi, runtime) {
       }
       return { cancel: true };
     }
+    runtime.ensureConfig(ctx.cwd);
     runtime.compactHookInFlight = true;
     try {
-      runtime.ensureConfig(ctx.cwd);
       return await withDebugLogContext(debugContext(runtime, ctx), () => handleCompaction(pi, event, ctx, runtime));
     } finally {
       runtime.compactHookInFlight = false;
@@ -3348,7 +3344,6 @@ function debugSessionMetadata(ctx) {
   }
 }
 function maybeLaunchConsolidation(pi, runtime, ctx) {
-  runtime.ensureConfig(ctx.cwd);
   if (runtime.config.passive === true) return void 0;
   if (runtime.consolidationInFlight) return void 0;
   const entries = ctx.sessionManager.getBranch();
@@ -3708,7 +3703,7 @@ function hasConfiguredProviderCredential(registry, model) {
 }
 var Runtime = class {
   config = { ...DEFAULTS };
-  configLoaded = false;
+  lastGoodSettings = /* @__PURE__ */ new Map();
   consolidationInFlight = false;
   consolidationPromise = null;
   consolidationPhase;
@@ -3730,10 +3725,16 @@ var Runtime = class {
   availabilityRecheckedAt = /* @__PURE__ */ new Map();
   /** Deliberate-empty backoff (#23): skip observer re-fires over the same span until enough new tokens arrive. */
   observerEmptyBackoff;
+  /**
+   * Re-read the settings, so a running session picks up changes. Every hook and
+   * command calls this first. While a consolidation run or a compaction hook is
+   * in flight it does nothing: those read `this.config` across awaits and must
+   * finish on the settings they started with. An unreadable settings file keeps
+   * its last good content.
+   */
   ensureConfig(cwd) {
-    if (this.configLoaded) return;
-    this.config = loadConfig(cwd);
-    this.configLoaded = true;
+    if (this.consolidationInFlight || this.compactHookInFlight) return;
+    this.config = loadConfig(cwd, process.env, this.lastGoodSettings);
   }
   /**
    * Resolve the model memory workers should use.

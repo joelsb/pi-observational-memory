@@ -43,7 +43,6 @@ describe("resolveModel debug diagnostics", () => {
 
 	async function resolve(registry: unknown, model: unknown) {
 		const runtime = new Runtime();
-		runtime.configLoaded = true;
 		return withDebugLogContext({ enabled: true }, () =>
 			runtime.resolveModel({ model, modelRegistry: registry as any, hasUI: false }),
 		);

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -447,34 +447,45 @@ export function readEnvConfig(env: NodeJS.ProcessEnv = process.env): Partial<Con
 	return {};
 }
 
+/** Last successfully read content of each settings file, by path. */
+export type LastGoodSettings = Map<string, Record<string, unknown>>;
+
+/**
+ * One settings file's content. A file that is missing, half-written or not a
+ * JSON object yields its last good content from `lastGood`, or `{}` when it was
+ * never read successfully.
+ */
+function readSettings(path: string, lastGood: LastGoodSettings): Record<string, unknown> {
+	try {
+		const raw: unknown = JSON.parse(readFileSync(path, "utf-8"));
+		if (isRecord(raw)) lastGood.set(path, raw);
+	} catch {
+		// Missing or invalid: use the last good content below.
+	}
+	return lastGood.get(path) ?? {};
+}
+
 /** Pi's `compaction.enabled` from one settings file, if present and boolean. */
-function readPiCompactionEnabled(path: string): boolean | undefined {
-	if (!existsSync(path)) return undefined;
-	try {
-		const raw = JSON.parse(readFileSync(path, "utf-8")) as Record<string, unknown>;
-		const compaction = raw.compaction;
-		return isRecord(compaction) && typeof compaction.enabled === "boolean" ? compaction.enabled : undefined;
-	} catch {
-		return undefined;
-	}
+function piCompactionEnabled(settings: Record<string, unknown>): boolean | undefined {
+	const compaction = settings.compaction;
+	return isRecord(compaction) && typeof compaction.enabled === "boolean" ? compaction.enabled : undefined;
 }
 
-function readNamespacedConfig(path: string): Partial<Config> {
-	if (!existsSync(path)) return {};
-	try {
-		const raw = JSON.parse(readFileSync(path, "utf-8")) as Record<string, unknown>;
-		const nested = raw[SETTINGS_KEY];
-		return isRecord(nested) ? normalizeSettingsConfig(nested) : {};
-	} catch {
-		return {};
-	}
+function namespacedConfig(settings: Record<string, unknown>): Partial<Config> {
+	const nested = settings[SETTINGS_KEY];
+	return isRecord(nested) ? normalizeSettingsConfig(nested) : {};
 }
 
-export function loadConfig(cwd: string, env: NodeJS.ProcessEnv = process.env): Config {
-	const globalPath = join(getAgentDir(), "settings.json");
-	const projectPath = join(cwd, ".pi", "settings.json");
-	const globalConfig = readNamespacedConfig(globalPath);
-	const projectConfig = readNamespacedConfig(projectPath);
+/** Pass the same `lastGood` on every call to keep good settings when a file is unreadable. */
+export function loadConfig(
+	cwd: string,
+	env: NodeJS.ProcessEnv = process.env,
+	lastGood: LastGoodSettings = new Map(),
+): Config {
+	const globalSettings = readSettings(join(getAgentDir(), "settings.json"), lastGood);
+	const projectSettings = readSettings(join(cwd, ".pi", "settings.json"), lastGood);
+	const globalConfig = namespacedConfig(globalSettings);
+	const projectConfig = namespacedConfig(projectSettings);
 	const envConfig = readEnvConfig(env);
 	const merged = {
 		...DEFAULTS,
@@ -488,8 +499,8 @@ export function loadConfig(cwd: string, env: NodeJS.ProcessEnv = process.env): C
 		merged.observationsPoolMaxTokens,
 	) ?? derivedObservationPoolTarget(merged.observationsPoolMaxTokens);
 
-	const piAutoCompactionEnabled = readPiCompactionEnabled(projectPath)
-		?? readPiCompactionEnabled(globalPath)
+	const piAutoCompactionEnabled = piCompactionEnabled(projectSettings)
+		?? piCompactionEnabled(globalSettings)
 		?? DEFAULTS.piAutoCompactionEnabled;
 
 	return {

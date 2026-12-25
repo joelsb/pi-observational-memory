@@ -150,7 +150,7 @@ describe("OAuth provider end-to-end consolidation", () => {
 		};
 
 		const runtime = new Runtime();
-		runtime.configLoaded = true;
+		runtime.ensureConfig = () => {}; // keep the config set below
 		runtime.config = { ...DEFAULTS, observeAfterTokens: 1, reflectAfterTokens: 1_000_000, agentMaxTurns: 1 };
 
 		registerConsolidationTrigger(pi as any, runtime);
@@ -204,7 +204,7 @@ describe("OAuth provider end-to-end consolidation", () => {
 		};
 
 		const runtime = new Runtime();
-		runtime.configLoaded = true;
+		runtime.ensureConfig = () => {}; // keep the config set below
 		runtime.config = { ...DEFAULTS, observeAfterTokens: 1, reflectAfterTokens: 1_000_000, agentMaxTurns: 1 };
 
 		registerConsolidationTrigger(pi as any, runtime);

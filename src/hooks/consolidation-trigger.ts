@@ -470,9 +470,8 @@ function debugSessionMetadata(ctx: ConsolidationCtx): { sessionId?: string; sess
 	}
 }
 
-/** Launch a consolidation run when any stage is due. Returns its promise, or undefined when nothing launched. */
+/** Launch a consolidation run when any stage is due, on the config the calling hook just refreshed. Returns its promise, or undefined when nothing launched. */
 function maybeLaunchConsolidation(pi: ExtensionAPI, runtime: Runtime, ctx: ConsolidationCtx): Promise<void> | undefined {
-	runtime.ensureConfig(ctx.cwd);
 	if (runtime.config.passive === true) return undefined;
 	if (runtime.consolidationInFlight) return undefined;
 

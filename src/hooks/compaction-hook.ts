@@ -319,9 +319,10 @@ export function registerCompactionHook(pi: ExtensionAPI, runtime: Runtime): void
 			return { cancel: true };
 		}
 
+		// Before the flag: ensureConfig keeps the config fixed while it is set.
+		runtime.ensureConfig(ctx.cwd);
 		runtime.compactHookInFlight = true;
 		try {
-			runtime.ensureConfig(ctx.cwd);
 			return await withDebugLogContext(debugContext(runtime, ctx), () => handleCompaction(pi, event, ctx, runtime));
 		} finally {
 			runtime.compactHookInFlight = false;

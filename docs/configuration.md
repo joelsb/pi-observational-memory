@@ -22,7 +22,7 @@ All extension-owned settings live under:
 }
 ```
 
-The extension loads config once for its runtime. After changing settings, restart Pi or reload the extension so the new values are picked up.
+The extension re-reads both settings files when a hook or `/om:` command runs, so a running session uses changed settings from its next memory run, with no reload. A memory run or compaction already in progress finishes on the settings it started with. If a settings file is missing or is not valid JSON at that moment, its last good content stays in use; deleting a settings file therefore needs `/reload` to take effect, while removing the `observational-memory` block from a valid file applies at once.
 
 ## Full V3 example
 

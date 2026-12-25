@@ -1,6 +1,6 @@
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { poolCandidates, readExhaustedLedger, readMultiPass, type StagePool } from "./account-pool.js";
-import { type Config, type ConfiguredModel, DEFAULTS, isTierModel, loadConfig, type MemoryStage, stageOverride } from "./config.js";
+import { type Config, type ConfiguredModel, DEFAULTS, isTierModel, type LastGoodSettings, loadConfig, type MemoryStage, stageOverride } from "./config.js";
 import { debugLog } from "./debug-log.js";
 
 /** `pool` minus the candidate serving exactly `model` (same account and model id). */
@@ -135,7 +135,7 @@ export interface LaunchCtx {
 
 export class Runtime {
 	config: Config = { ...DEFAULTS };
-	configLoaded = false;
+	private readonly lastGoodSettings: LastGoodSettings = new Map();
 	consolidationInFlight = false;
 	consolidationPromise: Promise<void> | null = null;
 	consolidationPhase: ConsolidationPhase | undefined;
@@ -162,10 +162,16 @@ export class Runtime {
 		tokensAtEmpty: number;
 	} | undefined;
 
+	/**
+	 * Re-read the settings, so a running session picks up changes. Every hook and
+	 * command calls this first. While a consolidation run or a compaction hook is
+	 * in flight it does nothing: those read `this.config` across awaits and must
+	 * finish on the settings they started with. An unreadable settings file keeps
+	 * its last good content.
+	 */
 	ensureConfig(cwd: string): void {
-		if (this.configLoaded) return;
-		this.config = loadConfig(cwd);
-		this.configLoaded = true;
+		if (this.consolidationInFlight || this.compactHookInFlight) return;
+		this.config = loadConfig(cwd, process.env, this.lastGoodSettings);
 	}
 
 	/**
