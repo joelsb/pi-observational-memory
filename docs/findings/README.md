@@ -7,3 +7,4 @@
 | 2026-12-21 | [Expired OAuth token skips account rotation and lands on a spent fallback](2026-12-21-expired-token-skips-rotation.md) | unverified |
 | 2026-12-22 | [Memory workers send Codex no prompt cache key](2026-12-22-memory-workers-send-no-cache-key.md) | unverified |
 | 2026-12-22 | [Compaction in the middle of a turn drops the user's current request](2026-12-22-compaction-drops-current-request.md) | unverified |
+| 2026-12-26 | [Memory workers pay Anthropic's 1-hour cache price](2026-12-26-memory-workers-pay-1-hour-cache-price.md) | proven working |

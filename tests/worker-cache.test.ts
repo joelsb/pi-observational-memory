@@ -10,10 +10,13 @@ import { observation, reflection } from "./fixtures/session.js";
 const SESSION = "01a29d44-cc5b-75d1-b369-6ee09e62974e";
 const CODEX = { api: "openai-codex-responses", provider: "openai-codex-2" };
 
-/** Run one worker with a fake loop and return the session id its provider call would carry. */
-async function sentSessionId(stage: "observer" | "reflector" | "dropper", model: object, sessionId?: string): Promise<string | undefined> {
-	let config: { sessionId?: string } = {};
-	const agentLoop = ((_prompts: unknown, _context: unknown, loopConfig: { sessionId?: string }) => {
+type Stage = "observer" | "reflector" | "dropper";
+type SentConfig = { sessionId?: string; cacheRetention?: string };
+
+/** Run one worker with a fake loop and return the loop config its provider call would carry. */
+async function sentConfig(stage: Stage, model: object, sessionId?: string): Promise<SentConfig> {
+	let config: SentConfig = {};
+	const agentLoop = ((_prompts: unknown, _context: unknown, loopConfig: SentConfig) => {
 		config = loopConfig;
 		return { async *[Symbol.asyncIterator]() {}, result: async () => ({}) };
 	}) as any;
@@ -26,7 +29,11 @@ async function sentSessionId(stage: "observer" | "reflector" | "dropper", model:
 	} else {
 		await runDropper({ ...common, reflections: [reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"])], observations, targetTokens: 20 });
 	}
-	return config.sessionId;
+	return config;
+}
+
+async function sentSessionId(stage: Stage, model: object, sessionId?: string): Promise<string | undefined> {
+	return (await sentConfig(stage, model, sessionId)).sessionId;
 }
 
 describe("worker prompt cache key", () => {
@@ -50,5 +57,15 @@ describe("worker prompt cache key", () => {
 		handlers.session_shutdown?.({}, { sessionManager: { getSessionId: () => SESSION } });
 		unregister();
 		expect(cleaned).toEqual([`om-observer-${SESSION}`, `om-reflector-${SESSION}`, `om-dropper-${SESSION}`]);
+	});
+});
+
+describe("worker prompt cache lifetime", () => {
+	it.each(["observer", "reflector", "dropper"] as const)("asks Anthropic for the 5-minute cache for the %s, whatever the chat uses", async (stage) => {
+		expect((await sentConfig(stage, { api: "anthropic-messages", provider: "anthropic" }, SESSION)).cacheRetention).toBe("short");
+	});
+
+	it.each(["observer", "reflector", "dropper"] as const)("leaves the cache lifetime alone for the %s on other providers", async (stage) => {
+		expect((await sentConfig(stage, CODEX, SESSION)).cacheRetention).toBeUndefined();
 	});
 });

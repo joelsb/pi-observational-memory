@@ -1576,6 +1576,7 @@ function workerCacheKey(stage, sessionId) {
   return `om-${stage}-${sessionId}`;
 }
 function workerCacheOptions(model, stage, sessionId) {
+  if (model.api === "anthropic-messages") return { cacheRetention: "short" };
   return sessionId && model.api === "openai-codex-responses" ? { sessionId: workerCacheKey(stage, sessionId) } : {};
 }
 function closeWorkerConnections(sessionId) {
