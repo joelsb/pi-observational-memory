@@ -25,19 +25,21 @@ Chat on the same account read 96% from cache.
 ## Fix
 
 - d257178: each stage sends its own stable key, `om-<stage>-<session id>`, on `openai-codex-responses` only (`src/agents/worker-cache.ts`). pi-ai keeps a Codex connection open per session id, so `session_shutdown` closes the workers' connections.
-- 6ea91e7: the key is behind the setting `workerPromptCacheKey`, off by default, because package commits reach every machine. On 2026-12-22 it is on only on the Mac.
+- 6ea91e7: the key is behind the setting `workerPromptCacheKey`, off by default, because package commits reach every machine. On the Mac since 2026-12-22, on ssh-joel and OMEN since 2026-12-26 20:56 UTC.
 
 ## Proof
 
-This proves the key is sent, not that it raises cache reads.
+The first three points prove the key is sent, the last two that it raises cache reads.
 
 - Failing case, `src` at d257178^ with the test file from d257178: `npx vitest run tests/worker-cache.test.ts` printed `AssertionError: expected undefined to be 'om-observer-01a29d44-cc5b-75d1-b369-6…'` and `Tests  4 failed | 3 passed (7)`.
 - Passing case, at 6ea91e7: the same command printed `Tests  7 passed (7)`.
 - Real pi run, observed by the agent session that made the fix on 2026-12-22: with the setting on, the Codex websocket carried session id `om-observer-<session>`; with it off, it did not.
+- Same synthetic work on the Mac, `gpt-6.2-sol` observer, three rounds each, 2026-12-26: key off read 0% from cache every time (about $0.065 list price per run), key on read 50%, 55% and 49% (about $0.035).
+- One run on ssh-joel and one on OMEN with their own settings, 2026-12-26: 50% each.
 
 ## Status
 
-unverified: the effect on cache reads is not measured, because the account is at its weekly limit until 2026-12-26 21:53 UTC. A check is scheduled for 2026-12-27.
+proven working for the observer: seen by the agent session that ran the comparison, 2026-12-26. Reflector and dropper read 49% and 53% on real Mac sessions with the key on, without a controlled comparison.
 
 ## Do not undo
 
