@@ -1285,6 +1285,25 @@ function renderRecallSourceEntries(entries) {
 function record(value) {
   return value && typeof value === "object" ? value : void 0;
 }
+function oneLineNote(prefix, value, suffix) {
+  const budget = 200 - prefix.length - suffix.length;
+  const quote = (text) => JSON.stringify(text).replace(
+    /[\u0085\u2028\u2029]/g,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`
+  );
+  const quoted = quote(value.slice(0, budget));
+  if (value.length <= budget && quoted.length <= budget) return `${prefix}${quoted}${suffix}`;
+  let snippet = "";
+  for (const char of value) {
+    const escaped = quote(char).slice(1, -1);
+    if (snippet.length + escaped.length + 3 > budget) break;
+    snippet += escaped;
+  }
+  return `${prefix}"${snippet}\u2026"${suffix}`;
+}
+function skillNote(name) {
+  return oneLineNote("[skill ", name, " text left out]");
+}
 function isSkillOrRulePath(path) {
   const components = posix.normalize(path).split("/");
   const name = components.pop() ?? "";
@@ -1332,23 +1351,26 @@ function omitSkillBlocks(text) {
   const parts = [];
   let hasOwnText = false;
   let keptFrom = 0;
-  let next = 0;
-  while (next < text.length) {
-    const open = text.indexOf("<skill", next);
-    if (open === -1) break;
-    next = open + 6;
-    if (!/[\s>]/.test(text[next] ?? "")) continue;
-    const startOfBody = text.indexOf(">", next);
-    if (startOfBody === -1) break;
-    const close = text.indexOf("</skill>", startOfBody + 1);
-    if (close === -1) break;
-    const name = text.slice(next, startOfBody).match(/(?:^|\s)name\s*=\s*(?:"([^"]*)"|'([^']*)')/);
-    const skill = name?.[1] ?? name?.[2];
-    const before = text.slice(keptFrom, open);
-    hasOwnText ||= !!before.trim();
-    parts.push(before, skill ? `[skill ${skill} text left out]` : "[skill text left out]");
-    next = close + 8;
-    keptFrom = next;
+  let offset = 0;
+  let pending;
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const start = offset;
+    offset += line.length + 1;
+    if (pending) {
+      if (/<skill(?=[\s>])/.test(line)) return void 0;
+      if (line === "</skill>") {
+        const before = text.slice(keptFrom, pending.start);
+        hasOwnText ||= !!before.trim();
+        parts.push(before, skillNote(pending.skill));
+        keptFrom = start + line.length;
+        pending = void 0;
+      }
+      continue;
+    }
+    const match = /^<skill name="([^"\r]+)" location="[^"\r]+">$/.exec(line);
+    if (match && lines[i + 1]?.startsWith("References are relative to ")) pending = { start, skill: match[1] };
   }
   if (!parts.length) return void 0;
   const after = text.slice(keptFrom);
@@ -1359,21 +1381,28 @@ function omittedSource(text) {
   return { text, omitted: true, tokens: estimateStringTokens(text) };
 }
 function createObserverProjection(branch) {
-  const printPaths = /* @__PURE__ */ new Map();
+  const latestPrint = /* @__PURE__ */ new Map();
+  const resultPaths = /* @__PURE__ */ new Map();
   for (const entry of branch) {
     if (entry.type !== "message") continue;
     const message = record(entry.message);
+    if (message?.role === "toolResult" && message.isError === false && entry.id && typeof message.toolCallId === "string" && typeof message.toolName === "string") {
+      const print = latestPrint.get(message.toolCallId);
+      if (print?.tool === message.toolName.toLowerCase()) resultPaths.set(entry.id, print.paths);
+    }
     if (message?.role !== "assistant" || !Array.isArray(message.content)) continue;
     for (const item of message.content) {
       const call = record(item);
-      if (call?.type !== "toolCall" || typeof call.id !== "string" || typeof call.name !== "string") continue;
+      if (call?.type !== "toolCall" || typeof call.id !== "string" || !call.id) continue;
+      latestPrint.delete(call.id);
+      if (typeof call.name !== "string") continue;
       const args = record(call.arguments);
-      const name = call.name.toLowerCase();
-      if (name === "read" && typeof args?.path === "string" && isSkillOrRulePath(args.path)) {
-        printPaths.set(call.id, [args.path]);
-      } else if (name === "bash" && typeof args?.command === "string") {
+      const tool = call.name.toLowerCase();
+      if (tool === "read" && typeof args?.path === "string" && isSkillOrRulePath(args.path)) {
+        latestPrint.set(call.id, { tool, paths: [args.path] });
+      } else if (tool === "bash" && typeof args?.command === "string") {
         const paths = bashPrintPaths(args.command);
-        if (paths) printPaths.set(call.id, paths);
+        if (paths) latestPrint.set(call.id, { tool, paths });
       }
     }
   }
@@ -1381,7 +1410,7 @@ function createObserverProjection(branch) {
     if (entry.type === "custom_message" && entry.customType === "repo-skills") {
       const skills = record(entry.details)?.skills;
       const names = Array.isArray(skills) ? skills.filter((name) => typeof name === "string" && !!name) : [];
-      return omittedSource(names.length ? names.map((name) => `[skill ${name} text left out]`).join("\n") : "[repo skill text left out]");
+      return omittedSource(names.length ? names.map(skillNote).join("\n") : "[repo skill text left out]");
     }
     const message = entry.type === "message" ? record(entry.message) : void 0;
     if (message?.role === "system") return omittedSource("");
@@ -1405,9 +1434,9 @@ function createObserverProjection(branch) {
       const projected = { ...entry, message: { ...message, content } };
       return { text: serializeBranchEntries([projected]), omitted: omitted && !substantive, tokens: estimateEntryTokens(projected) };
     }
-    if (message?.role === "toolResult" && message.isError === false && typeof message.toolCallId === "string") {
-      const paths = printPaths.get(message.toolCallId);
-      if (paths) return omittedSource(paths.map((path) => `[text of ${path} left out: skill or rule file]`).join("\n"));
+    if (message?.role === "toolResult" && entry.id) {
+      const paths = resultPaths.get(entry.id);
+      if (paths) return omittedSource(paths.map((path) => oneLineNote("[text of ", path, " left out: skill or rule file]")).join("\n"));
     }
     return void 0;
   };
@@ -3573,17 +3602,22 @@ async function runConsolidationPipeline(pi, runtime, ctx) {
 }
 async function runObserverStage(pi, runtime, ctx, resolver) {
   const entries = ctx.sessionManager.getBranch();
-  const tokens = stageTokens(entries, OM_OBSERVATIONS_RECORDED, realContextTokens(ctx), observerSourceTokens);
+  const currentTokens = realContextTokens(ctx);
+  const sourceTokens = observerSourceTokens(entries);
+  const providerTokens = currentTokens === void 0 ? void 0 : workerProviderGrowth(entries, OM_OBSERVATIONS_RECORDED, currentTokens);
+  const tokens = Math.max(sourceTokens, providerTokens ?? 0);
   if (tokens < runtime.config.observeAfterTokens) return "continue";
   const sessionMetadata = debugSessionMetadata(ctx);
   const sessionIdentity = sessionMetadata.sessionId ?? sessionMetadata.sessionFile;
   const coverageId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
   const backoff = runtime.observerEmptyBackoff;
   if (backoff) {
-    if (sessionIdentity !== backoff.sessionIdentity || coverageId !== backoff.coverageId || tokens >= backoff.tokensAtEmpty + runtime.config.observeAfterTokens) {
+    const sourceGrowth = sourceTokens - backoff.sourceTokensAtEmpty;
+    const providerGrowth = providerTokens !== void 0 && backoff.providerTokensAtEmpty !== void 0 ? providerTokens - backoff.providerTokensAtEmpty : 0;
+    if (sessionIdentity !== backoff.sessionIdentity || coverageId !== backoff.coverageId || Math.max(sourceGrowth, providerGrowth) >= runtime.config.observeAfterTokens) {
       runtime.observerEmptyBackoff = void 0;
     } else {
-      debugLog("observer.empty_backoff", { tokens, resumeAtTokens: backoff.tokensAtEmpty + runtime.config.observeAfterTokens });
+      debugLog("observer.empty_backoff", { sourceGrowth, providerGrowth, retryAfterTokens: runtime.config.observeAfterTokens });
       return "continue";
     }
   }
@@ -3677,7 +3711,7 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
   const observations = observerRun.value;
   if (!observations || observations.length === 0) {
     debugLog("observer.empty", { coversUpToId });
-    runtime.observerEmptyBackoff = { sessionIdentity, coverageId, tokensAtEmpty: tokens };
+    runtime.observerEmptyBackoff = { sessionIdentity, coverageId, sourceTokensAtEmpty: sourceTokens, providerTokensAtEmpty: providerTokens };
     if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
       "Observational memory: observer found nothing new in this chunk (coverage unchanged; will retry later)",
       "info"

@@ -553,7 +553,10 @@ async function runObserverStage(
 	resolver: ModelResolver,
 ): Promise<StageOutcome> {
 	const entries = ctx.sessionManager.getBranch() as Entry[];
-	const tokens = stageTokens(entries, OM_OBSERVATIONS_RECORDED, realContextTokens(ctx), observerSourceTokens);
+	const currentTokens = realContextTokens(ctx);
+	const sourceTokens = observerSourceTokens(entries);
+	const providerTokens = currentTokens === undefined ? undefined : workerProviderGrowth(entries, OM_OBSERVATIONS_RECORDED, currentTokens);
+	const tokens = Math.max(sourceTokens, providerTokens ?? 0);
 	if (tokens < runtime.config.observeAfterTokens) return "continue";
 
 	const sessionMetadata = debugSessionMetadata(ctx);
@@ -566,14 +569,19 @@ async function runObserverStage(
 	// drop the backoff as soon as coverage advances.
 	const backoff = runtime.observerEmptyBackoff;
 	if (backoff) {
+		// Check each clock against its own snapshot. An omission can make
+		// provider growth unavailable between the empty attempt and this turn.
+		const sourceGrowth = sourceTokens - backoff.sourceTokensAtEmpty;
+		const providerGrowth = providerTokens !== undefined && backoff.providerTokensAtEmpty !== undefined
+			? providerTokens - backoff.providerTokensAtEmpty : 0;
 		if (
 			sessionIdentity !== backoff.sessionIdentity
 			|| coverageId !== backoff.coverageId
-			|| tokens >= backoff.tokensAtEmpty + runtime.config.observeAfterTokens
+			|| Math.max(sourceGrowth, providerGrowth) >= runtime.config.observeAfterTokens
 		) {
 			runtime.observerEmptyBackoff = undefined;
 		} else {
-			debugLog("observer.empty_backoff", { tokens, resumeAtTokens: backoff.tokensAtEmpty + runtime.config.observeAfterTokens });
+			debugLog("observer.empty_backoff", { sourceGrowth, providerGrowth, retryAfterTokens: runtime.config.observeAfterTokens });
 			return "continue";
 		}
 	}
@@ -684,7 +692,7 @@ async function runObserverStage(
 		// Deliberate empty: routine info, not a warning, and back off re-fires
 		// over the same span (#23).
 		debugLog("observer.empty", { coversUpToId });
-		runtime.observerEmptyBackoff = { sessionIdentity, coverageId, tokensAtEmpty: tokens };
+		runtime.observerEmptyBackoff = { sessionIdentity, coverageId, sourceTokensAtEmpty: sourceTokens, providerTokensAtEmpty: providerTokens };
 		if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
 			"Observational memory: observer found nothing new in this chunk (coverage unchanged; will retry later)",
 			"info",

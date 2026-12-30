@@ -9,7 +9,7 @@ vi.mock("../src/agents/observer/agent.js", async (importOriginal) => ({
 
 import { registerCompactionHook } from "../src/hooks/compaction-hook.js";
 import { OM_OBSERVATIONS_RECORDED } from "../src/session-ledger/index.js";
-import { compactionEntry, observation, observationsRecordedEntry, rawMessage, type TestEntry } from "./fixtures/session.js";
+import { compactionEntry, observation, observationsRecordedEntry, piSkillBlock, rawMessage, type TestEntry } from "./fixtures/session.js";
 
 function userMessage(id: string, text = `user ${id}`): TestEntry {
 	return rawMessage(id, text);
@@ -148,7 +148,7 @@ describe("compaction hook synchronous catch-up", () => {
 	it("advances over an omitted-only gap without running a catch-up worker", async () => {
 		const entries = laggingBranch();
 		entries.splice(4, 2,
-			rawMessage("skill-body", '<skill name="alpha">Injected body</skill>'),
+			rawMessage("skill-body", piSkillBlock("alpha", "Injected body")),
 			rawMessage("system", "", { message: { role: "system", content: "", sections: { projectContext: "rules" } } }),
 		);
 		const { run, pi } = setup({ entries });

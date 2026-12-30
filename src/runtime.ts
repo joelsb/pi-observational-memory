@@ -159,7 +159,8 @@ export class Runtime {
 	observerEmptyBackoff: {
 		sessionIdentity: string | undefined;
 		coverageId: string | undefined;
-		tokensAtEmpty: number;
+		sourceTokensAtEmpty: number;
+		providerTokensAtEmpty?: number;
 	} | undefined;
 
 	/**

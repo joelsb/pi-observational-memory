@@ -6,6 +6,26 @@ function record(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" ? value as Record<string, unknown> : undefined;
 }
 
+function oneLineNote(prefix: string, value: string, suffix: string): string {
+	const budget = 200 - prefix.length - suffix.length;
+	const quote = (text: string) => JSON.stringify(text).replace(/[\u0085\u2028\u2029]/g,
+		(char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+	const quoted = quote(value.slice(0, budget));
+	if (value.length <= budget && quoted.length <= budget) return `${prefix}${quoted}${suffix}`;
+
+	let snippet = "";
+	for (const char of value) {
+		const escaped = quote(char).slice(1, -1);
+		if (snippet.length + escaped.length + 3 > budget) break; // quotes and ellipsis
+		snippet += escaped;
+	}
+	return `${prefix}"${snippet}…"${suffix}`;
+}
+
+function skillNote(name: string): string {
+	return oneLineNote("[skill ", name, " text left out]");
+}
+
 function isSkillOrRulePath(path: string): boolean {
 	const components = posix.normalize(path).split("/");
 	const name = components.pop() ?? "";
@@ -60,23 +80,28 @@ function omitSkillBlocks(text: string): { text: string; omitted: boolean } | und
 	const parts: string[] = [];
 	let hasOwnText = false;
 	let keptFrom = 0;
-	let next = 0;
-	while (next < text.length) {
-		const open = text.indexOf("<skill", next);
-		if (open === -1) break;
-		next = open + 6;
-		if (!/[\s>]/.test(text[next] ?? "")) continue;
-		const startOfBody = text.indexOf(">", next);
-		if (startOfBody === -1) break;
-		const close = text.indexOf("</skill>", startOfBody + 1);
-		if (close === -1) break;
-		const name = text.slice(next, startOfBody).match(/(?:^|\s)name\s*=\s*(?:"([^"]*)"|'([^']*)')/);
-		const skill = name?.[1] ?? name?.[2];
-		const before = text.slice(keptFrom, open);
-		hasOwnText ||= !!before.trim();
-		parts.push(before, skill ? `[skill ${skill} text left out]` : "[skill text left out]");
-		next = close + 8;
-		keptFrom = next;
+	let offset = 0;
+	let pending: { start: number; skill: string } | undefined;
+	const lines = text.split("\n");
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i];
+		const start = offset;
+		offset += line.length + 1;
+		if (pending) {
+			// An unfinished quoted block may contain the genuine opening. In
+			// that case we cannot tell which text belongs to the injected block.
+			if (/<skill(?=[\s>])/.test(line)) return undefined;
+			if (line === "</skill>") {
+				const before = text.slice(keptFrom, pending.start);
+				hasOwnText ||= !!before.trim();
+				parts.push(before, skillNote(pending.skill));
+				keptFrom = start + line.length;
+				pending = undefined;
+			}
+			continue;
+		}
+		const match = /^<skill name="([^"\r]+)" location="[^"\r]+">$/.exec(line);
+		if (match && lines[i + 1]?.startsWith("References are relative to ")) pending = { start, skill: match[1] };
 	}
 	if (!parts.length) return undefined;
 	const after = text.slice(keptFrom);
@@ -91,21 +116,30 @@ function omittedSource(text: string): ProjectedSource {
 }
 
 export function createObserverProjection(branch: RenderableEntry[]): (entry: RenderableEntry) => ProjectedSource | undefined {
-	const printPaths = new Map<string, string[]>();
+	const latestPrint = new Map<string, { tool: string; paths: string[] }>();
+	const resultPaths = new Map<string, string[]>();
 	for (const entry of branch) {
 		if (entry.type !== "message") continue;
 		const message = record(entry.message);
+		if (message?.role === "toolResult" && message.isError === false && entry.id
+			&& typeof message.toolCallId === "string" && typeof message.toolName === "string") {
+			const print = latestPrint.get(message.toolCallId);
+			if (print?.tool === message.toolName.toLowerCase()) resultPaths.set(entry.id, print.paths);
+		}
 		if (message?.role !== "assistant" || !Array.isArray(message.content)) continue;
 		for (const item of message.content) {
 			const call = record(item);
-			if (call?.type !== "toolCall" || typeof call.id !== "string" || typeof call.name !== "string") continue;
+			if (call?.type !== "toolCall" || typeof call.id !== "string" || !call.id) continue;
+			// Overwrite the match even when the new call is not a print.
+			latestPrint.delete(call.id);
+			if (typeof call.name !== "string") continue;
 			const args = record(call.arguments);
-			const name = call.name.toLowerCase();
-			if (name === "read" && typeof args?.path === "string" && isSkillOrRulePath(args.path)) {
-				printPaths.set(call.id, [args.path]);
-			} else if (name === "bash" && typeof args?.command === "string") {
+			const tool = call.name.toLowerCase();
+			if (tool === "read" && typeof args?.path === "string" && isSkillOrRulePath(args.path)) {
+				latestPrint.set(call.id, { tool, paths: [args.path] });
+			} else if (tool === "bash" && typeof args?.command === "string") {
 				const paths = bashPrintPaths(args.command);
-				if (paths) printPaths.set(call.id, paths);
+				if (paths) latestPrint.set(call.id, { tool, paths });
 			}
 		}
 	}
@@ -114,7 +148,7 @@ export function createObserverProjection(branch: RenderableEntry[]): (entry: Ren
 		if (entry.type === "custom_message" && entry.customType === "repo-skills") {
 			const skills = record(entry.details)?.skills;
 			const names = Array.isArray(skills) ? skills.filter((name): name is string => typeof name === "string" && !!name) : [];
-			return omittedSource(names.length ? names.map((name) => `[skill ${name} text left out]`).join("\n") : "[repo skill text left out]");
+			return omittedSource(names.length ? names.map(skillNote).join("\n") : "[repo skill text left out]");
 		}
 		const message = entry.type === "message" ? record(entry.message) : undefined;
 		if (message?.role === "system") return omittedSource("");
@@ -139,9 +173,9 @@ export function createObserverProjection(branch: RenderableEntry[]): (entry: Ren
 			const projected = { ...entry, message: { ...message, content } };
 			return { text: serializeBranchEntries([projected]), omitted: omitted && !substantive, tokens: estimateEntryTokens(projected) };
 		}
-		if (message?.role === "toolResult" && message.isError === false && typeof message.toolCallId === "string") {
-			const paths = printPaths.get(message.toolCallId);
-			if (paths) return omittedSource(paths.map((path) => `[text of ${path} left out: skill or rule file]`).join("\n"));
+		if (message?.role === "toolResult" && entry.id) {
+			const paths = resultPaths.get(entry.id);
+			if (paths) return omittedSource(paths.map((path) => oneLineNote("[text of ", path, " left out: skill or rule file]")).join("\n"));
 		}
 		return undefined;
 	};

@@ -166,7 +166,7 @@ describe("V3 /om:status", () => {
 		const output = await setup({ entries }).run();
 
 		expect(output).toContain("Next observation: ~8 / 10 tokens (80%)");
-		expect(output).toContain("Next reflection:  ~9 / 20 observed tokens (45%)");
+		expect(output).toContain("Next reflection:  ~10 / 20 observed tokens (50%)");
 		expect(output).toContain("Next compaction:  ~11 / 30 observed source tokens (37%)");
 		expect(output).toContain("Observer backlog: ~3 unobserved source tokens since the compaction boundary");
 	});
