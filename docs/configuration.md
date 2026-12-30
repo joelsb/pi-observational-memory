@@ -59,8 +59,8 @@ You can omit everything. Defaults work for ordinary sessions, and if `model` is 
 
 | Setting | Type | Default | What it controls |
 | --- | ---: | ---: | --- |
-| `observeAfterTokens` | positive integer | `10000` | Raw/source token threshold for observer runs. |
-| `reflectAfterTokens` | positive integer | `20000` | Raw/source token threshold for reflector runs; successful reflection creates dropper maintenance opportunities. |
+| `observeAfterTokens` | positive integer | `10000` | Projected source or comparable provider-growth threshold for observer runs. |
+| `reflectAfterTokens` | positive integer | `20000` | Projected observed source or comparable provider-growth threshold for reflector runs. Successful reflection creates dropper maintenance opportunities. |
 | `observerChunkMaxTokens` | positive integer | derived; minimum `256` | Maximum estimated tokens sent to one observer run. Unset: 20% of the resolved memory model's context window, or `60000` when unknown. |
 | `compactAfterTokens` | positive integer | `81000` | Estimated source-entry threshold for proactive auto-compaction, counted after the latest compaction boundary and only up to the observation frontier. |
 | `compactionMaxRetainedTokens` | positive integer | derived | Maximum estimated source tokens the compaction hook may keep in context when it retains entries the observer has not reached yet. Unset: half of the active session model's context window, or `60000` when unknown. |
@@ -100,11 +100,16 @@ Invalid values are ignored. Positive-integer settings must be finite integers gr
 
 Default: `10000`.
 
-The observer runs from Pi's `turn_end` hook. It counts raw/source tokens after the latest `om.observations.recorded.data.coversUpToId` marker. When the count reaches `observeAfterTokens`, the observer receives source entries after that marker and may append a non-empty `om.observations.recorded` ledger entry.
+The observer estimates projected source tokens after the latest observation coverage marker, either `om.observations.recorded` or `om.observer.skipped`.
+The projection sends no system messages and replaces injected skill and rule text with short notes.
+A chunk with only intentionally omitted sources advances coverage with `om.observer.skipped` without calling the worker.
 
-When Pi reports provider context usage, the observer is also due once the real context has grown by `observeAfterTokens` since the coverage marker (or since the latest compaction, when coverage is behind it). Either measure reaching the threshold launches the observer: the provider delta catches content the character heuristic undercounts, and the raw backlog keeps an observer that fell behind several compactions from starving on a small context window that Pi compacts every few thousand tokens.
+Either the projected estimate or comparable provider context growth reaching `observeAfterTokens` makes the observer due.
+Provider growth starts from the first valid assistant reply before there is any coverage or compaction, and otherwise uses the coverage or more recent compaction anchor.
+If the interval contains omitted source, only the projected estimate applies.
 
-Lower values create smaller chunks and more frequent model calls. Higher values reduce model-call frequency but let unobserved raw conversation accumulate longer. If the observer deliberately emits no observations, no ledger entry is written; the same range remains uncovered, and the observer retries after another `observeAfterTokens` of source tokens accumulate.
+Lower values run the worker more often.
+If the model deliberately emits no observations, it does not advance coverage and retries after another `observeAfterTokens` of growth on either comparable clock.
 
 ## `observerChunkMaxTokens`
 
@@ -118,7 +123,8 @@ Set an explicit value when a provider exposes a context window that differs from
 
 Default: `20000`.
 
-The reflector uses this source-token threshold. Reflector progress counts source entries between the latest `om.reflections.recorded.data.coversUpToId` marker and the latest observation coverage marker — material the observer has already turned into observations. Source the observer has not reached yet does not count, so an observer draining a large backlog in small chunks does not trigger a reflector (and dropper) pass after every chunk. When Pi reports provider context usage, real context growth of `reflectAfterTokens` since the marker also makes the reflector due.
+The reflector estimates projected source tokens between the latest reflection coverage marker and latest observation coverage marker.
+Comparable provider context growth since the reflection anchor can also make the reflector due, as with the observer.
 
 The dropper no longer uses `reflectAfterTokens` as its own launch threshold. Dropper work is gated by successful reflection: after the reflector records non-empty reflections in a consolidation pass, the dropper may run if the folded active observation ledger is over `observationsPoolTargetTokens`. It can see same-turn new reflections before deciding what to prune.
 
@@ -276,7 +282,7 @@ Default: `2`. Set `0` to disable.
 
 When the background observer is behind Pi's proposed cut, the hook used to either retain the unobserved tail or delegate the whole range to Pi's native summarizer. Both cost headroom: retaining keeps raw source in context, and a native summary is prose that Pi rewrites and grows on every compaction (12k tokens after a hundred rounds on a local model) and that can hit the model's output cap. Instead, when observation coverage exists, the hook now observes the gap synchronously, up to this many observer chunks, appending coverage for each recorded chunk, and then re-resolves the cut, usually landing on Pi's proposed boundary with a bounded summary.
 
-This runs inside `session_before_compact`, where Pi waits for the hook and no session request is in flight, so the memory model does not compete with the session even when both share one server. A chunk that records nothing, fails, or is aborted stops the catch-up; the remaining gap is retained or delegated as before, and nothing is appended for a failed chunk. Catch-up reads from the global observation frontier, not from the start of the retained range: a coverage marker claims every source entry before it, so unread source between the frontier and an earlier compaction boundary is included in the catch-up input rather than silently marked as observed. Catch-up is skipped while a background consolidation run is in flight and when the ledger has no observation coverage at all, so an empty memory still delegates to Pi's native summarizer without a model call.
+This runs inside `session_before_compact`, where Pi waits for the hook and no session request is in flight, so the memory model does not compete with the session even when both share one server. A chunk with only intentionally omitted sources advances coverage without a worker call. A worker that returns no observations, fails, or is aborted stops catch-up without advancing coverage, and the remaining gap is retained or delegated. Catch-up reads from the global observation frontier, not from the start of the retained range: a coverage marker claims every source entry before it, so unread source between the frontier and an earlier compaction boundary is included in the catch-up input rather than silently marked as observed. Catch-up is skipped while a background consolidation run is in flight and when the ledger has no observation coverage at all, so an empty memory still delegates to Pi's native summarizer without a model call.
 
 ## `workerMemoryMaxTokens`
 

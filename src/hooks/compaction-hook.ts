@@ -202,7 +202,7 @@ async function handleCompaction(pi: ExtensionAPI, event: SessionBeforeCompactEve
 			signal: event.signal,
 		});
 		debugLog("compaction.catch_up", { ...catchUp, gapEntries: resolution.gap.entryCount, gapTokens: resolution.gap.tokens });
-		if (catchUp.chunksRecorded > 0) {
+		if (catchUp.chunksRecorded > 0 || catchUp.chunksSkipped > 0) {
 			entries = (ctx.sessionManager?.getBranch?.() as Entry[] | undefined) ?? entries;
 			resolution = resolveCompactionCut(entries, firstKeptEntryId, { maxRetainedTokens, reason });
 		}

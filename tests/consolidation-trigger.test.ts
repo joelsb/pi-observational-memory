@@ -17,6 +17,7 @@ vi.mock("../src/agents/reflector/agent.js", () => ({ runReflector: mockAgents.ru
 vi.mock("../src/agents/dropper/agent.js", () => ({ runDropper: mockAgents.runDropper }));
 
 import { ObserverStreamError } from "../src/agents/observer/agent.js";
+import { recallObservationTool } from "../src/tools/recall-observation.js";
 import { registerConsolidationTrigger } from "../src/hooks/consolidation-trigger.js";
 import observationalMemory from "../src/index.js";
 import { Runtime } from "../src/runtime.js";
@@ -28,6 +29,7 @@ import {
 import {
 	compactionEntry,
 	observation,
+	piSkillBlock,
 	observationsDroppedEntry,
 	observationsRecordedEntry,
 	rawMessage,
@@ -584,6 +586,214 @@ describe("V3 consolidation trigger", () => {
 	const obsB = observation("bbbbbbbbbbbb", { sourceEntryIds: ["raw-2"], tokenCount: 10 });
 	const refA = reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"]);
 
+	it("records observation coverage without sending the system message to the worker", async () => {
+		const { fireTurnEnd, runLaunchedWork, pi } = setup({ entries: [
+			rawMessage("system", "", { message: { role: "system", content: "", sections: { projectContext: "synthetic system rules" } } }),
+			rawMessage("raw-1", "Real session work"),
+		], reflectAfterTokens: 1000 });
+		mockAgents.runObserver.mockResolvedValue([obsA]);
+
+		fireTurnEnd();
+		await runLaunchedWork();
+
+		expect(mockAgents.runObserver.mock.calls[0]?.[0].allowedSourceEntryIds).toEqual(["raw-1"]);
+		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, expect.objectContaining({ coversUpToId: "raw-1" }));
+	});
+
+	it("replaces a successful skill read with its path even when the call is before coverage", async () => {
+		const { fireTurnEnd, runLaunchedWork, pi, ctx } = setup({ entries: [
+			rawMessage("call", "", { message: { role: "assistant", content: [{ type: "toolCall", id: "read-1", name: "Read", arguments: { path: "./skills/alpha/reference.md" } }] } }),
+			observationsRecordedEntry("prior", { observations: [obsA], coversUpToId: "call" }),
+			rawMessage("result", "", { message: { role: "toolResult", toolName: "Read", toolCallId: "read-1", isError: false, content: [{ type: "text", text: "Complete pack of skill text" }] } }),
+			rawMessage("raw-1", "Real session work"),
+		], reflectAfterTokens: 1000 });
+		mockAgents.runObserver.mockResolvedValue([observation("cccccccccccc", { sourceEntryIds: ["result"] })]);
+
+		fireTurnEnd();
+		await runLaunchedWork();
+
+		const input = mockAgents.runObserver.mock.calls[0]?.[0];
+		expect(input?.chunk).toContain('[text of "./skills/alpha/reference.md" left out: skill or rule file]');
+		expect(input?.chunk).not.toContain("Complete pack of skill text");
+		expect(input?.allowedSourceEntryIds).toEqual(["result", "raw-1"]);
+		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, expect.objectContaining({ coversUpToId: "raw-1" }));
+		const recalled = await recallObservationTool.execute("recall-1", { id: "cccccccccccc" }, undefined, undefined, ctx as any);
+		expect(recalled.details?.sourceEntries[0].content).toBe("Complete pack of skill text");
+	});
+
+	it("pairs each result with the nearest earlier call when a tool id is reused", async () => {
+		const pairs = [
+			{ id: "read-first", callId: "same-a", name: "Read", path: "AGENTS.md", text: "First rule body" },
+			{ id: "work-second", callId: "same-a", name: "read", path: "src/output.txt", text: "Work after the rule read" },
+			{ id: "work-first", callId: "same-b", name: "read", path: "src/output.txt", text: "Work before the rule read" },
+			{ id: "read-second", callId: "same-b", name: "read", path: "CLAUDE.md", text: "Second rule body" },
+			{ id: "missing-id", callId: "", name: "read", path: "SKILL.md", text: "Unmatched result stays" },
+		];
+		const { fireTurnEnd, runLaunchedWork } = setup({ entries: pairs.flatMap(({ id, callId, name, path, text }) => [
+			rawMessage(`${id}-call`, "", { message: { role: "assistant", content: [{ type: "toolCall", id: callId, name, arguments: { path } }] } }),
+			rawMessage(id, "", { message: { role: "toolResult", toolName: "read", toolCallId: callId, isError: false, content: [{ type: "text", text }] } }),
+		]), reflectAfterTokens: 1000 });
+
+		fireTurnEnd();
+		await runLaunchedWork();
+
+		const chunk = mockAgents.runObserver.mock.calls[0]?.[0].chunk;
+		expect(chunk).toContain("Work after the rule read");
+		expect(chunk).toContain("Work before the rule read");
+		expect(chunk).toContain("Unmatched result stays");
+		expect(chunk).not.toContain("First rule body");
+		expect(chunk).not.toContain("Second rule body");
+	});
+
+	it.each([
+		["read", false], ["read", true], ["bash", false], ["bash", true],
+	] as const)("keeps every parallel result for an ambiguous %s id (rule first: %s)", async (tool, ruleFirst) => {
+		const work = tool === "read" ? { path: "src/a.ts" } : { command: "npm test" };
+		const rule = tool === "read" ? { path: "AGENTS.md" } : { command: "cat AGENTS.md" };
+		const call = (args: object) => ({ type: "toolCall", id: "reused", name: tool, arguments: args });
+		const result = (id: string, text: string) => rawMessage(id, "", { message: {
+			role: "toolResult", toolName: tool, toolCallId: "reused", isError: false, content: [{ type: "text", text }],
+		} });
+		const { fireTurnEnd, runLaunchedWork } = setup({ entries: [
+			rawMessage("parallel", "", { message: { role: "assistant", content: (ruleFirst ? [rule, work] : [work, rule]).map(call) } }),
+			result("first", ruleFirst ? "First rule body" : "First work body"),
+			result("second", ruleFirst ? "Second work body" : "Second rule body"),
+			rawMessage("next", "", { message: { role: "assistant", content: [call(rule)] } }),
+			result("third", "Later unambiguous rule body"),
+		], reflectAfterTokens: 1000 });
+
+		fireTurnEnd();
+		await runLaunchedWork();
+
+		const chunk: string = mockAgents.runObserver.mock.calls[0]?.[0].chunk;
+		expect(chunk).toContain(ruleFirst ? "Second work body" : "First work body");
+		expect(chunk).toContain(ruleFirst ? "First rule body" : "Second rule body");
+		expect(chunk).not.toContain("Later unambiguous rule body");
+		expect(chunk).toContain('[text of "AGENTS.md" left out: skill or rule file]');
+	});
+
+	it("omits pure bash prints but keeps mixed commands, failures and skill edits", async () => {
+		const calls = [
+			{ id: "print", name: "Bash", arguments: { command: "cd ./skills/alpha && sed -n '1,10p' reference.md" } },
+			{ id: "mixed", name: "bash", arguments: { command: "cat SKILL.md && git diff -- SKILL.md" } },
+			{ id: "edit", name: "edit", arguments: { path: "SKILL.md", oldText: "old", newText: "new" } },
+			{ id: "failed", name: "Read", arguments: { path: "AGENTS.md" } },
+		];
+		const { fireTurnEnd, runLaunchedWork } = setup({ entries: [
+			rawMessage("call", "", { message: { role: "assistant", content: calls.map((call) => ({ type: "toolCall", ...call })) } }),
+			...[
+				["print", "Bash", false, "Skill print body"],
+				["mixed", "bash", false, "Skill body, then real diff"],
+				["edit", "edit", false, "Replaced old with new in SKILL.md"],
+				["failed", "Read", true, "Could not read AGENTS.md"],
+			].map(([id, toolName, isError, text]) => rawMessage(String(id), "", { message: { role: "toolResult", toolName, toolCallId: id, isError, content: [{ type: "text", text }] } })),
+		], reflectAfterTokens: 1000 });
+
+		fireTurnEnd();
+		await runLaunchedWork();
+
+		const chunk = mockAgents.runObserver.mock.calls[0]?.[0].chunk;
+		expect(chunk).toContain('[text of "./skills/alpha/reference.md" left out: skill or rule file]');
+		expect(chunk).not.toContain("Skill print body");
+		expect(chunk).toContain("Skill body, then real diff");
+		expect(chunk).toContain("Replaced old with new in SKILL.md");
+		expect(chunk).toContain(`"path":"SKILL.md","oldText":"old","newText":"new"`);
+		expect(chunk).toContain("Could not read AGENTS.md");
+	});
+
+	it("keeps the user's exact words beside a skill and preserves an unclosed block", async () => {
+		const { fireTurnEnd, runLaunchedWork } = setup({ entries: [
+			rawMessage("raw-1", `Before  \n${piSkillBlock("alpha", "Synthetic skill body")}\n\nAfter <skill name="incomplete">keep me`),
+		], reflectAfterTokens: 1000 });
+
+		fireTurnEnd();
+		await runLaunchedWork();
+
+		const chunk = mockAgents.runObserver.mock.calls[0]?.[0].chunk;
+		expect(chunk).toContain('Before  \n[skill "alpha" text left out]\n\nAfter <skill name="incomplete">keep me');
+		expect(chunk).not.toContain("Synthetic skill body");
+	});
+
+	it("keeps literal skill tags and does not pair an unfinished quoted block with an injected block", async () => {
+		const inline = 'The <skill name> tag is parsed wrong. Keep the old format.';
+		const literal = 'Change how <skill ...> is matched, never touch recall, and stop at </skill>.';
+		const xml = '<skill>my own pasted XML or code</skill>';
+		const quoted = '<skill name="quoted" location="/skills/quoted/SKILL.md">\nReferences are relative to /skills/quoted.\n\nMy own request goes here.';
+		const ambiguous = `${quoted}\n${piSkillBlock("alpha", "Synthetic skill body")}`;
+		const notInjected = '<skill name="plain" location="/skills/plain/SKILL.md">\nNo generated reference header here.\n</skill>';
+		const inlineClose = '<skill name="plain" location="/skills/plain/SKILL.md">\nReferences are relative to /skills/plain.\nMy own text </skill>';
+		const { fireTurnEnd, runLaunchedWork } = setup({ entries: [
+			rawMessage("inline", `${inline}\n${piSkillBlock("alpha", "Synthetic skill body")}`),
+			rawMessage("literal", literal),
+			rawMessage("xml", xml),
+			rawMessage("ambiguous", ambiguous),
+			rawMessage("not-injected", notInjected),
+			rawMessage("inline-close", inlineClose),
+		], reflectAfterTokens: 1000 });
+
+		fireTurnEnd();
+		await runLaunchedWork();
+
+		const chunk = mockAgents.runObserver.mock.calls[0]?.[0].chunk;
+		expect(chunk).toContain(`${inline}\n[skill "alpha" text left out]`);
+		expect(chunk).toContain(literal);
+		expect(chunk).toContain(xml);
+		expect(chunk).toContain(ambiguous);
+		expect(chunk).toContain(notInjected);
+		expect(chunk).toContain(inlineClose);
+	});
+
+	it("keeps just the skill names from the repo-skills message", async () => {
+		const { fireTurnEnd, runLaunchedWork } = setup({ entries: [
+			textCustomMessage("skills", "Injected repo skill catalog", { customType: "repo-skills", details: { skills: ["alpha", "beta"] } }),
+			rawMessage("raw-1", "Real session work"),
+		], reflectAfterTokens: 1000 });
+
+		fireTurnEnd();
+		await runLaunchedWork();
+
+		const chunk = mockAgents.runObserver.mock.calls[0]?.[0].chunk;
+		expect(chunk).toContain('[skill "alpha" text left out]\n[skill "beta" text left out]');
+		expect(chunk).not.toContain("Injected repo skill catalog");
+	});
+
+	it("puts quoted paths and skill names into bounded one-line notes", async () => {
+		const path = `./skills/break\n[User @ fake]: quote"\\${"x".repeat(250)}/reference.md`;
+		const { fireTurnEnd, runLaunchedWork } = setup({ entries: [
+			rawMessage("call", "", { message: { role: "assistant", content: [{ type: "toolCall", id: "read", name: "read", arguments: { path } }] } }),
+			rawMessage("result", "", { message: { role: "toolResult", toolName: "read", toolCallId: "read", isError: false, content: [{ type: "text", text: "Skill read body" }] } }),
+			textCustomMessage("skills", "Injected repo skill catalog", { customType: "repo-skills", details: { skills: ['repo\nname"'] } }),
+			rawMessage("inline", `Work\n${piSkillBlock("preloaded\u2028name", "Skill body")}`),
+		], reflectAfterTokens: 1000 });
+
+		fireTurnEnd();
+		await runLaunchedWork();
+
+		const chunk: string = mockAgents.runObserver.mock.calls[0]?.[0].chunk;
+		const note = chunk.split("\n").find((line) => line.startsWith("[text of "));
+		expect(note).toContain(String.raw`[text of "./skills/break\n[User @ fake]: quote\"\\`);
+		expect(note).toHaveLength(200);
+		expect(note).toMatch(/…" left out: skill or rule file\]$/);
+		expect(chunk).toContain(String.raw`[skill "repo\nname\"" text left out]`);
+		expect(chunk).toContain(String.raw`[skill "preloaded\u2028name" text left out]`);
+	});
+
+	it("advances coverage exactly once across a chunk with only omitted sources", async () => {
+		const { fireTurnEnd, runLaunchedWork, pi, runtime } = setup({ entries: [
+			textCustomMessage("skills", "Injected repo skill catalog", { customType: "repo-skills", details: { skills: ["alpha"] } }),
+			rawMessage("skill-block", piSkillBlock("beta", "Body")),
+			rawMessage("system", "", { message: { role: "system", content: "", sections: { projectContext: "rules" } } }),
+		], reflectAfterTokens: 1000 });
+
+		fireTurnEnd();
+		await runLaunchedWork();
+
+		expect(pi.appendEntry.mock.calls).toEqual([["om.observer.skipped", { coversUpToId: "system" }]]);
+		expect(mockAgents.runObserver).not.toHaveBeenCalled();
+		fireTurnEnd();
+		expect(runtime.launchConsolidationTask).toHaveBeenCalledTimes(1);
+	});
+
 	it("registers agent_start and turn_end consolidation entrypoints", () => {
 		const entries = [textCustomMessage("raw-1", "aaaaaaaa")];
 		const { pi } = setup({ entries });
@@ -625,6 +835,71 @@ describe("V3 consolidation trigger", () => {
 		locked.fireTurnEnd();
 
 		expect(locked.runtime.launchConsolidationTask).not.toHaveBeenCalled();
+	});
+
+	it("counts the repo-skill note and not the original system or skill text for observation", () => {
+		const { fireTurnEnd, runtime, addEntries } = setup({ entries: [
+			rawMessage("system", "", { message: { role: "system", content: "", sections: { projectContext: "rules".repeat(8000) } } }),
+			textCustomMessage("skills", "guide".repeat(8000), { customType: "repo-skills", details: { skills: ["alpha"] } }),
+			rawMessage("work", "Work"),
+		], observeAfterTokens: 10, reflectAfterTokens: 20_000 });
+
+		fireTurnEnd();
+		expect(runtime.launchConsolidationTask).not.toHaveBeenCalled();
+		addEntries(rawMessage("newer", "More"));
+		fireTurnEnd();
+		expect(runtime.launchConsolidationTask).toHaveBeenCalledOnce();
+	});
+
+	it("counts only the projected source through observation coverage for reflection", async () => {
+		const { fireTurnEnd, runLaunchedWork, runtime, addEntries } = setup({ entries: [
+			rawMessage("raw-1", "Earlier work"),
+			reflectionsRecordedEntry("prior-reflection", { reflections: [refA], coversUpToId: "raw-1" }),
+			rawMessage("skill-block", piSkillBlock("alpha", "guide".repeat(8000))),
+			rawMessage("work", "Work"),
+			observationsRecordedEntry("observed-work", { observations: [obsA], coversUpToId: "work" }),
+		], observeAfterTokens: 10_000, reflectAfterTokens: 10 });
+
+		fireTurnEnd();
+		expect(runtime.launchConsolidationTask).not.toHaveBeenCalled();
+		addEntries(rawMessage("newer", "More"));
+		fireTurnEnd();
+		expect(runtime.launchConsolidationTask).not.toHaveBeenCalled();
+		addEntries(observationsRecordedEntry("observed-more", { observations: [obsB], coversUpToId: "newer" }));
+		fireTurnEnd();
+		await runLaunchedWork();
+		expect(mockAgents.runReflector).toHaveBeenCalledOnce();
+	});
+
+	it("does not reintroduce omitted tool text through provider growth", () => {
+		const { fireTurnEnd, runtime, ctx } = setup({ entries: [
+			rawMessage("first-reply", "", { message: { role: "assistant", content: [{ type: "text", text: "Starting work" }], stopReason: "end_turn", usage: { totalTokens: 72_106 } } }),
+			observationsRecordedEntry("prior-observation", { observations: [obsA], coversUpToId: "first-reply" }),
+			reflectionsRecordedEntry("prior-reflection", { reflections: [refA], coversUpToId: "first-reply" }),
+			rawMessage("call", "", { message: { role: "assistant", content: [{ type: "toolCall", id: "read-large", name: "read", arguments: { path: "AGENTS.md" } }] } }),
+			rawMessage("result", "", { message: { role: "toolResult", toolName: "read", toolCallId: "read-large", isError: false, content: [{ type: "text", text: "rules".repeat(8000) }] } }),
+		], observeAfterTokens: 1000, reflectAfterTokens: 1000 });
+		Object.assign(ctx, { getContextUsage: () => ({ tokens: 100_106 }) });
+
+		fireTurnEnd();
+		expect(runtime.launchConsolidationTask).not.toHaveBeenCalled();
+	});
+
+	it("starts provider growth at the first valid assistant reply, not the initial context size", () => {
+		const { fireTurnEnd, runtime, ctx, addEntries } = setup({ entries: [
+			rawMessage("question", "A brief question"),
+			rawMessage("aborted", "", { message: { role: "assistant", content: [], stopReason: "aborted", usage: { totalTokens: 10 } } }),
+			rawMessage("reply", "", { message: { role: "assistant", content: [{ type: "text", text: "A brief reply" }], stopReason: "end_turn", usage: { totalTokens: 72_106 } } }),
+		], observeAfterTokens: 10_000, reflectAfterTokens: 20_000 });
+		let tokens = 72_106;
+		Object.assign(ctx, { getContextUsage: () => ({ tokens }) });
+
+		fireTurnEnd();
+		expect(runtime.launchConsolidationTask).not.toHaveBeenCalled();
+		addEntries(rawMessage("newer", "Another reply"));
+		tokens = 82_106;
+		fireTurnEnd();
+		expect(runtime.launchConsolidationTask).toHaveBeenCalledOnce();
 	});
 
 	it("launches on a due raw backlog even when provider growth since the last compaction is below the threshold", () => {
@@ -932,7 +1207,8 @@ describe("V3 consolidation trigger", () => {
 		expect(runtime.observerEmptyBackoff).toEqual({
 			sessionIdentity: "session-1",
 			coverageId: undefined,
-			tokensAtEmpty: 10,
+			sourceTokensAtEmpty: 10,
+			providerTokensAtEmpty: undefined,
 		});
 
 		// Same span, only 5 new tokens (< observeAfterTokens more): no re-fire.
@@ -951,6 +1227,29 @@ describe("V3 consolidation trigger", () => {
 		await runLaunchedWork();
 		expect(mockAgents.runObserver).toHaveBeenCalledTimes(2);
 		expect(runtime.observerEmptyBackoff).toBeUndefined();
+	});
+
+	it("retries after projected growth when a skill makes provider growth incomparable", async () => {
+		const { fire, runLaunchedWork, addEntries, ctx } = setup({ entries: [
+			rawMessage("anchor", "", { message: { role: "assistant", content: [], stopReason: "end_turn", usage: { totalTokens: 1000 } } }),
+			textCustomMessage("raw-1", "a".repeat(16)),
+		], observeAfterTokens: 20, reflectAfterTokens: 999 });
+		let tokens = 1100;
+		Object.assign(ctx, { getContextUsage: () => ({ tokens }) });
+		fire();
+		await runLaunchedWork();
+		expect(mockAgents.runObserver).toHaveBeenCalledOnce();
+
+		tokens = 1200;
+		addEntries(textCustomMessage("skills", "guide".repeat(1000), { customType: "repo-skills", details: { skills: ["alpha"] } }));
+		fire();
+		await runLaunchedWork();
+		expect(mockAgents.runObserver).toHaveBeenCalledOnce();
+
+		addEntries(rawMessage("new-work", "b".repeat(48)));
+		fire();
+		await runLaunchedWork();
+		expect(mockAgents.runObserver).toHaveBeenCalledTimes(2);
 	});
 
 	it("does not apply deliberate-empty backoff to another session", async () => {

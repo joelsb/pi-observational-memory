@@ -69,14 +69,14 @@ V3 raw-token progress counts only source entries:
 
 Memory ledger entries and compaction entries do not add raw-token progress.
 
-Every V3 ledger entry has `data.coversUpToId`. That field is a progress and projection watermark. Worker clocks count raw/source tokens after the latest valid watermark for that worker's ledger type:
+A coverage marker's `data.coversUpToId` is a progress watermark.
+Observer and reflector estimates use the observer's projected source, while the auto-compaction clock keeps the original source estimates.
 
 | Worker/trigger | Progress source |
 |---|---|
-| Observer | latest `om.observations.recorded.data.coversUpToId` |
-| Reflector | latest `om.reflections.recorded.data.coversUpToId` |
-| Dropper | latest `om.observations.dropped.data.coversUpToId` |
-| Auto-compaction | latest compaction boundary |
+| Observer | After the latest `om.observations.recorded` or `om.observer.skipped` coverage marker |
+| Reflector | From the latest `om.reflections.recorded` coverage marker through observation coverage |
+| Auto-compaction | From the latest compaction boundary through observation coverage, or the branch end if Pi's backstop is off |
 
 The watermark is also used to decide whether a memory ledger entry belongs to a bounded projection. It is not provenance. Provenance lives in `sourceEntryIds` and `supportingObservationIds`.
 
@@ -105,7 +105,8 @@ type Observation = {
 }
 ```
 
-The builder rejects empty observation arrays, so no empty progress entries are written.
+The builder rejects empty observation arrays.
+When an observer chunk contains only intentionally omitted sources, `om.observer.skipped` stores `data.coversUpToId` without recording observations.
 
 ### Reflections recorded
 
@@ -167,11 +168,11 @@ The observer trigger runs on `turn_end`.
 1. Load config if needed.
 2. Skip if `passive` is true.
 3. Skip if `observerInFlight` is true.
-4. Count raw/source tokens since latest observation coverage.
+4. Estimate projected source tokens since observation coverage and consider comparable provider growth.
 5. Skip if below `observeAfterTokens`.
 6. Honor any deliberate-empty backoff until another `observeAfterTokens` of source tokens arrive.
 7. Select the oldest size-capped chunk after the latest observation coverage marker.
-8. Serialize those source entries for the observer prompt.
+8. Project those source entries for the observer prompt. Advance coverage without calling the model if every source was intentionally omitted.
 9. Resolve the memory model.
 10. Run `runObserver()` in a background task.
 11. Validate source ids returned by the model.
@@ -188,7 +189,7 @@ Reflect/drop also runs on `turn_end`, but only when the observer is not due.
 2. Skip if `passive` is true.
 3. Skip if observer or reflect/drop work is already in flight.
 4. Skip if observer progress has reached `observeAfterTokens`.
-5. Check the reflector raw-token clock against `reflectAfterTokens`.
+5. Check the reflector's projected source estimate and comparable provider growth against `reflectAfterTokens`.
 6. Resolve the model only for stages that are ready to run.
 7. Fold current ledger state.
 8. If reflector is due and observation coverage exists, run the reflector. Each active observation line is annotated with current reflection coverage (`none`, `partial`, or `strong`) so the reflector can review uncovered durable facts without treating coverage as a quota.

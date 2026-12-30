@@ -150,6 +150,27 @@ describe("V3 /om:status", () => {
 		expect(output).toContain("Observer backlog: ~0 unobserved source tokens since the compaction boundary");
 	});
 
+	it("shows projected worker estimates but keeps compaction and retention counts raw", async () => {
+		const entries = [
+			rawMessage("old", "Pre-compaction work"),
+			reflectionsRecordedEntry("prior-reflection", { reflections: [reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"])], coversUpToId: "old" }),
+			compactionEntry("cmp", { firstKeptEntryId: "system" }),
+			rawMessage("system", "", { message: { role: "system", content: "", sections: { projectContext: "s".repeat(16) } } }),
+			textCustomMessage("skills", "a".repeat(20), { customType: "repo-skills", details: { skills: ["alpha"] } }),
+			rawMessage("observed", "abcdefgh"),
+			observationsRecordedEntry("om-cov", { observations: [observation("aaaaaaaaaaaa")], coversUpToId: "observed" }),
+			textCustomMessage("new-skills", "b".repeat(8), { customType: "repo-skills", details: { skills: ["beta"] } }),
+			rawMessage("unobserved", "More"),
+		];
+
+		const output = await setup({ entries }).run();
+
+		expect(output).toContain("Next observation: ~8 / 10 tokens (80%)");
+		expect(output).toContain("Next reflection:  ~10 / 20 observed tokens (50%)");
+		expect(output).toContain("Next compaction:  ~11 / 30 observed source tokens (37%)");
+		expect(output).toContain("Observer backlog: ~3 unobserved source tokens since the compaction boundary");
+	});
+
 	it("counts only observed source tokens toward the next compaction and reports the unobserved backlog", async () => {
 		const entries = [
 			compactionEntry("cmp-1", { firstKeptEntryId: "raw-1" }),

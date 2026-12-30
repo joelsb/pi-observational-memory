@@ -116,6 +116,7 @@ export type RenderableEntry = {
 	customType?: string;
 	content?: unknown;
 	summary?: unknown;
+	details?: unknown;
 };
 
 function renderCustomMessage(entry: RenderableEntry, options: { recallFormat: boolean }): string {
@@ -163,11 +164,14 @@ export type SourceAddressedSerialization = {
 	sourceEntryIds: string[];
 	estimatedTokens: number;
 	truncatedSourceEntryIds: string[];
+	coverage?: { coversUpToId: string; omittedOnly: boolean };
 };
 
 export type SourceAddressedSerializationOptions = {
 	/** Maximum estimated tokens in the final source-addressed text. */
 	maxTokens?: number;
+	/** Optional projection of the entry's displayed text, before source labels and budget. */
+	render?: (entry: RenderableEntry) => { text: string; omitted?: boolean };
 };
 
 const SOURCE_OMISSION_MARKER =
@@ -204,11 +208,16 @@ export function serializeSourceAddressedBranchEntries(
 	const sourceEntryIds: string[] = [];
 	const truncatedSourceEntryIds: string[] = [];
 	let estimatedTokens = 0;
+	let coversUpToId: string | undefined;
+	let hasSubstantive = false;
 
 	for (const entry of entries) {
 		if (!entry.id || !isSourceRenderableEntry(entry)) continue;
-		const rendered = serializeBranchEntries([entry]);
-		if (!rendered.trim()) continue;
+		const { text: rendered, omitted } = options.render?.(entry) ?? { text: serializeBranchEntries([entry]) };
+		if (!rendered.trim()) {
+			if (omitted) coversUpToId = entry.id;
+			continue;
+		}
 		const label = `[Source entry id: ${entry.id}]`;
 		const block = `${label}\n${rendered}`;
 		const separator = blocks.length > 0 ? "\n\n" : "";
@@ -222,17 +231,23 @@ export function serializeSourceAddressedBranchEntries(
 			blocks.push(excerpt);
 			sourceEntryIds.push(entry.id);
 			truncatedSourceEntryIds.push(entry.id);
-			estimatedTokens = estimateStringTokens(excerpt);
+			coversUpToId = entry.id;
+			hasSubstantive ||= !omitted;
 			break;
 		}
 
 		blocks.push(block);
 		sourceEntryIds.push(entry.id);
+		coversUpToId = entry.id;
+		hasSubstantive ||= !omitted;
 		estimatedTokens += blockTokens;
 	}
 
 	const text = blocks.join("\n\n");
-	return { text, sourceEntryIds, estimatedTokens: estimateStringTokens(text), truncatedSourceEntryIds };
+	return {
+		text, sourceEntryIds, estimatedTokens: estimateStringTokens(text), truncatedSourceEntryIds,
+		...(options.render && coversUpToId ? { coverage: { coversUpToId, omittedOnly: !hasSubstantive } } : {}),
+	};
 }
 
 function renderRecallMessage(entry: RenderableEntry): string | null {

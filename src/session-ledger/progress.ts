@@ -2,6 +2,7 @@ import { estimateEntryTokens } from "../tokens.js";
 import {
 	OM_OBSERVATIONS_DROPPED,
 	OM_OBSERVATIONS_RECORDED,
+	OM_OBSERVER_SKIPPED,
 	OM_REFLECTIONS_RECORDED,
 	type Entry,
 	type V3MemoryCustomType,
@@ -34,8 +35,9 @@ function isNonEmptyArray(value: unknown): value is unknown[] {
 }
 
 function isValidCoverageEntry(entry: Entry, customType: V3MemoryCustomType): entry is Entry & { data: { coversUpToId: string } } {
-	if (entry.type !== "custom" || entry.customType !== customType) return false;
-	if (!isObject(entry.data) || typeof entry.data.coversUpToId !== "string") return false;
+	if (entry.type !== "custom" || !isObject(entry.data) || typeof entry.data.coversUpToId !== "string") return false;
+	if (customType === OM_OBSERVATIONS_RECORDED && entry.customType === OM_OBSERVER_SKIPPED) return true;
+	if (entry.customType !== customType) return false;
 
 	if (customType === OM_OBSERVATIONS_RECORDED) return isNonEmptyArray(entry.data.observations);
 	if (customType === OM_REFLECTIONS_RECORDED) return isNonEmptyArray(entry.data.reflections);
@@ -170,8 +172,10 @@ function validAssistantContextTokens(entry: Entry): number | undefined {
 	return contextTokensFromUsage(msg.usage);
 }
 
+type AssistantUsageAnchor = { index: number; tokens: number };
+
 /**
- * Real context tokens right after a compaction anchor.
+ * First valid assistant usage after a compaction anchor.
  *
  * Only usage from an assistant that responded AFTER the compaction is a valid
  * post-compaction baseline: pi's own docs state the last assistant usage
@@ -180,12 +184,16 @@ function validAssistantContextTokens(entry: Entry): number | undefined {
  * usage (pre-compaction scale, a different LLM call), so it is deliberately
  * NOT used as a baseline.
  */
-export function realContextTokensAfterCompaction(entries: Entry[], compactionIdx: number): number | undefined {
-	for (let i = compactionIdx + 1; i < entries.length; i++) {
-		const t = validAssistantContextTokens(entries[i]);
-		if (t !== undefined) return t;
+function firstAssistantUsageAfter(entries: Entry[], index: number): AssistantUsageAnchor | undefined {
+	for (let i = index + 1; i < entries.length; i++) {
+		const tokens = validAssistantContextTokens(entries[i]);
+		if (tokens !== undefined) return { index: i, tokens };
 	}
 	return undefined;
+}
+
+export function realContextTokensAfterCompaction(entries: Entry[], compactionIdx: number): number | undefined {
+	return firstAssistantUsageAfter(entries, compactionIdx)?.tokens;
 }
 
 /**
@@ -195,12 +203,16 @@ export function realContextTokensAfterCompaction(entries: Entry[], compactionIdx
  * raw estimate rather than measuring from zero, which would otherwise read the
  * full context as "growth" and re-fire stages every turn.
  */
-export function realContextTokensAtCoverage(entries: Entry[], coverageIdx: number): number | undefined {
-	for (let i = coverageIdx; i >= 0; i--) {
-		const t = validAssistantContextTokens(entries[i]);
-		if (t !== undefined) return t;
+function lastAssistantUsageAtOrBefore(entries: Entry[], index: number): AssistantUsageAnchor | undefined {
+	for (let i = index; i >= 0; i--) {
+		const tokens = validAssistantContextTokens(entries[i]);
+		if (tokens !== undefined) return { index: i, tokens };
 	}
 	return undefined;
+}
+
+export function realContextTokensAtCoverage(entries: Entry[], coverageIdx: number): number | undefined {
+	return lastAssistantUsageAtOrBefore(entries, coverageIdx)?.tokens;
 }
 
 /**
@@ -218,22 +230,18 @@ export function realTokensSinceAnchor(
 	entries: Entry[],
 	customType: V3MemoryCustomType | undefined,
 	currentContextTokens: number,
+	isComparable?: (anchorIndex: number) => boolean,
 ): number | undefined {
 	const coverageIdx = customType ? latestCoverageIndex(entries, customType) : -1;
 	const compactionIdx = findLastCompactionIndex(entries);
-	if (compactionIdx > coverageIdx) {
-		const baseline = realContextTokensAfterCompaction(entries, compactionIdx);
-		if (baseline === undefined) return undefined;
-		const delta = currentContextTokens - baseline;
-		return delta >= 0 ? delta : undefined;
-	}
-	if (coverageIdx >= 0) {
-		const baseline = realContextTokensAtCoverage(entries, coverageIdx);
-		if (baseline === undefined) return undefined;
-		const delta = currentContextTokens - baseline;
-		return delta >= 0 ? delta : undefined;
-	}
-	return Math.max(0, currentContextTokens);
+	// With neither coverage nor compaction, use the first valid assistant
+	// reply as the baseline, not the context's initial system/tool cost.
+	const baseline = coverageIdx >= 0 && coverageIdx >= compactionIdx
+		? lastAssistantUsageAtOrBefore(entries, coverageIdx)
+		: firstAssistantUsageAfter(entries, compactionIdx);
+	if (!baseline) return undefined;
+	const delta = currentContextTokens - baseline.tokens;
+	return delta >= 0 && (delta === 0 || !isComparable || isComparable(baseline.index)) ? delta : undefined;
 }
 
 /**

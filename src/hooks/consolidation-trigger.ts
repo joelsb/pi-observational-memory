@@ -9,10 +9,11 @@ import { createUsageAccumulator, type UsageSink, type WorkerUsage, workerFailure
 import { debugLog, withDebugLogContext } from "../debug-log.js";
 import { isTierModel, resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens, workerThinkingLevel as configWorkerThinkingLevel } from "../config.js";
 import type { ConsolidationPhase, ResolveCtx, ResolveResult, Runtime } from "../runtime.js";
-import { serializeSourceAddressedBranchEntries } from "../serialize.js";
+import { serializeObserverInput } from "../observer-input.js";
 import {
 	OM_OBSERVATIONS_DROPPED,
 	OM_OBSERVATIONS_RECORDED,
+	OM_OBSERVER_SKIPPED,
 	OM_REFLECTIONS_RECORDED,
 	OM_WORKER_FAILED,
 	buildObservationsDroppedData,
@@ -26,9 +27,6 @@ import {
 	latestCoverageIndex,
 	latestCoverageMarkerId,
 	observationToSummaryLine,
-	realTokensSinceAnchor,
-	rawTokensSinceObservationCoverage,
-	observedTokensSinceReflectionCoverage,
 	reflectionToSummaryLine,
 	type Entry,
 	type Observation,
@@ -36,6 +34,7 @@ import {
 	type V3MemoryCustomType,
 	type WorkerRunRecord,
 } from "../session-ledger/index.js";
+import { observerSourceTokens, reflectorSourceTokens, workerProviderGrowth } from "../session-ledger/worker-progress.js";
 
 type ResolvedModel = Extract<ResolveResult, { ok: true }>;
 
@@ -108,7 +107,7 @@ function stageDue(
 	// of growth), so a due raw backlog always counts.
 	if (rawEstimateFn(entries) >= threshold) return true;
 	if (currentTokens !== undefined) {
-		const real = realTokensSinceAnchor(entries, customType, currentTokens);
+		const real = workerProviderGrowth(entries, customType, currentTokens);
 		if (real !== undefined) return real >= threshold;
 	}
 	// Real delta unmeasurable (no usage baseline, or accounting basis changed) or
@@ -120,13 +119,13 @@ function stageDue(
 /** Stage progress: the larger of the raw uncovered backlog and the provider-reported growth. */
 function stageTokens(entries: Entry[], customType: V3MemoryCustomType, currentTokens: number | undefined, rawEstimateFn: (entries: Entry[]) => number): number {
 	const raw = rawEstimateFn(entries);
-	const real = currentTokens !== undefined ? realTokensSinceAnchor(entries, customType, currentTokens) : undefined;
+	const real = currentTokens !== undefined ? workerProviderGrowth(entries, customType, currentTokens) : undefined;
 	return real !== undefined ? Math.max(raw, real) : raw;
 }
 
 function anyStageDue(entries: Entry[], runtime: Runtime, currentTokens: number | undefined): boolean {
-	return stageDue(entries, runtime, currentTokens, OM_OBSERVATIONS_RECORDED, rawTokensSinceObservationCoverage, runtime.config.observeAfterTokens)
-		|| stageDue(entries, runtime, currentTokens, OM_REFLECTIONS_RECORDED, observedTokensSinceReflectionCoverage, runtime.config.reflectAfterTokens);
+	return stageDue(entries, runtime, currentTokens, OM_OBSERVATIONS_RECORDED, observerSourceTokens, runtime.config.observeAfterTokens)
+		|| stageDue(entries, runtime, currentTokens, OM_REFLECTIONS_RECORDED, reflectorSourceTokens, runtime.config.reflectAfterTokens);
 }
 
 function shouldNotifyWorker(runtime: Runtime, ctx: ConsolidationCtx): boolean {
@@ -571,7 +570,10 @@ async function runObserverStage(
 	resolver: ModelResolver,
 ): Promise<StageOutcome> {
 	const entries = ctx.sessionManager.getBranch() as Entry[];
-	const tokens = stageTokens(entries, OM_OBSERVATIONS_RECORDED, realContextTokens(ctx), rawTokensSinceObservationCoverage);
+	const currentTokens = realContextTokens(ctx);
+	const sourceTokens = observerSourceTokens(entries);
+	const providerTokens = currentTokens === undefined ? undefined : workerProviderGrowth(entries, OM_OBSERVATIONS_RECORDED, currentTokens);
+	const tokens = Math.max(sourceTokens, providerTokens ?? 0);
 	if (tokens < runtime.config.observeAfterTokens) return "continue";
 
 	const sessionMetadata = debugSessionMetadata(ctx);
@@ -584,14 +586,19 @@ async function runObserverStage(
 	// drop the backoff as soon as coverage advances.
 	const backoff = runtime.observerEmptyBackoff;
 	if (backoff) {
+		// Check each clock against its own snapshot. An omission can make
+		// provider growth unavailable between the empty attempt and this turn.
+		const sourceGrowth = sourceTokens - backoff.sourceTokensAtEmpty;
+		const providerGrowth = providerTokens !== undefined && backoff.providerTokensAtEmpty !== undefined
+			? providerTokens - backoff.providerTokensAtEmpty : 0;
 		if (
 			sessionIdentity !== backoff.sessionIdentity
 			|| coverageId !== backoff.coverageId
-			|| tokens >= backoff.tokensAtEmpty + runtime.config.observeAfterTokens
+			|| Math.max(sourceGrowth, providerGrowth) >= runtime.config.observeAfterTokens
 		) {
 			runtime.observerEmptyBackoff = undefined;
 		} else {
-			debugLog("observer.empty_backoff", { tokens, resumeAtTokens: backoff.tokensAtEmpty + runtime.config.observeAfterTokens });
+			debugLog("observer.empty_backoff", { sourceGrowth, providerGrowth, retryAfterTokens: runtime.config.observeAfterTokens });
 			return "continue";
 		}
 	}
@@ -619,10 +626,15 @@ async function runObserverStage(
 		sourceEntryIds,
 		estimatedTokens: chunkTokens,
 		truncatedSourceEntryIds,
-	} = serializeSourceAddressedBranchEntries(backlogEntries, { maxTokens: maxChunkTokens });
-	if (!chunk.trim() || sourceEntryIds.length === 0) return "continue";
-	const coversUpToId = sourceEntryIds.at(-1);
-	if (!coversUpToId) return "continue";
+		coverage,
+	} = serializeObserverInput(backlogEntries, entries, maxChunkTokens);
+	if (!coverage) return "continue";
+	const { coversUpToId, omittedOnly } = coverage;
+	if (omittedOnly) {
+		appendEntry(pi, OM_OBSERVER_SKIPPED, { coversUpToId });
+		runtime.observerEmptyBackoff = undefined;
+		return "continue";
+	}
 
 	if (sourceEntryIds.length < backlogEntries.length || truncatedSourceEntryIds.length > 0) {
 		debugLog("observer.chunk_capped", {
@@ -697,7 +709,7 @@ async function runObserverStage(
 		// Deliberate empty: routine info, not a warning, and back off re-fires
 		// over the same span (#23).
 		debugLog("observer.empty", { coversUpToId });
-		runtime.observerEmptyBackoff = { sessionIdentity, coverageId, tokensAtEmpty: tokens };
+		runtime.observerEmptyBackoff = { sessionIdentity, coverageId, sourceTokensAtEmpty: sourceTokens, providerTokensAtEmpty: providerTokens };
 		if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
 			"Observational memory: observer found nothing new in this chunk (coverage unchanged; will retry later)",
 			"info",
@@ -729,7 +741,7 @@ async function runReflectorStage(
 	resolver: ModelResolver,
 ): Promise<ReflectorStageResult> {
 	const entries = ctx.sessionManager.getBranch() as Entry[];
-	const reflectionTokens = stageTokens(entries, OM_REFLECTIONS_RECORDED, realContextTokens(ctx), observedTokensSinceReflectionCoverage);
+	const reflectionTokens = stageTokens(entries, OM_REFLECTIONS_RECORDED, realContextTokens(ctx), reflectorSourceTokens);
 	if (reflectionTokens < runtime.config.reflectAfterTokens) return { outcome: "continue", sameRunReflections: [] };
 
 	const observationCoverageId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);

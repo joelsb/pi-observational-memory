@@ -38,6 +38,10 @@ export const V2_DETAILS_TYPE = "observational-memory";
 
 const DEFAULT_TIMESTAMP = "2026-05-02T10:00:00.000Z";
 
+export function piSkillBlock(name: string, body: string): string {
+	return `<skill name="${name}" location="/skills/${name}/SKILL.md">\nReferences are relative to /skills/${name}.\n\n${body}\n</skill>`;
+}
+
 export function rawMessage(
 	id: string,
 	text: string,

@@ -10,11 +10,10 @@ import {
 	fullProjection,
 	observedTokensSinceLastCompaction,
 	rawTokensSinceLastCompaction,
-	rawTokensSinceObservationCoverage,
-	observedTokensSinceReflectionCoverage,
 	visibleProjection,
 	type Entry,
 } from "../session-ledger/index.js";
+import { observerSourceTokens, reflectorSourceTokens } from "../session-ledger/worker-progress.js";
 
 function pct(current: number, total: number): number {
 	return total > 0 ? Math.round((current / total) * 100) : 0;
@@ -93,8 +92,8 @@ export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void 
 				`Reflections:  ${folded.reflections.length} recorded / ${visible.reflections.length} visible`,
 				[addedSuffix(drift.reflectionsOnlyInFull.length)],
 			);
-			const obsProgress = rawTokensSinceObservationCoverage(entries);
-			const reflectionProgress = observedTokensSinceReflectionCoverage(entries);
+			const obsProgress = observerSourceTokens(entries);
+			const reflectionProgress = reflectorSourceTokens(entries);
 			const compactionProgress = compactionProgressFor(runtime, entries);
 			const unobservedSinceCompaction = Math.max(0, rawTokensSinceLastCompaction(entries) - observedTokensSinceLastCompaction(entries));
 			const contextWindow = typeof ctx.model?.contextWindow === "number" ? ctx.model.contextWindow : undefined;
