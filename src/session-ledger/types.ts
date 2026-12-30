@@ -1,4 +1,6 @@
 export const OM_OBSERVATIONS_RECORDED = "om.observations.recorded";
+/** Observation coverage without any worker output: every source was intentionally omitted. */
+export const OM_OBSERVER_SKIPPED = "om.observer.skipped";
 export const OM_REFLECTIONS_RECORDED = "om.reflections.recorded";
 export const OM_OBSERVATIONS_DROPPED = "om.observations.dropped";
 export const OM_FOLDED = "om.folded";

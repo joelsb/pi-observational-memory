@@ -14,6 +14,7 @@ vi.mock("../src/agents/reflector/agent.js", () => ({ runReflector: mockAgents.ru
 vi.mock("../src/agents/dropper/agent.js", () => ({ runDropper: mockAgents.runDropper }));
 
 import { ObserverStreamError } from "../src/agents/observer/agent.js";
+import { recallObservationTool } from "../src/tools/recall-observation.js";
 import { registerConsolidationTrigger } from "../src/hooks/consolidation-trigger.js";
 import {
 	OM_OBSERVATIONS_DROPPED,
@@ -170,6 +171,113 @@ describe("V3 consolidation trigger", () => {
 	const obsA = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], tokenCount: 10 });
 	const obsB = observation("bbbbbbbbbbbb", { sourceEntryIds: ["raw-2"], tokenCount: 10 });
 	const refA = reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"]);
+
+	it("records observation coverage without sending the system message to the worker", async () => {
+		const { fireTurnEnd, runLaunchedWork, pi } = setup({ entries: [
+			rawMessage("system", "", { message: { role: "system", content: "", sections: { projectContext: "synthetic system rules" } } }),
+			rawMessage("raw-1", "Real session work"),
+		], reflectAfterTokens: 1000 });
+		mockAgents.runObserver.mockResolvedValue([obsA]);
+
+		fireTurnEnd();
+		await runLaunchedWork();
+
+		expect(mockAgents.runObserver.mock.calls[0]?.[0].allowedSourceEntryIds).toEqual(["raw-1"]);
+		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, expect.objectContaining({ coversUpToId: "raw-1" }));
+	});
+
+	it("replaces a successful skill read with its path even when the call is before coverage", async () => {
+		const { fireTurnEnd, runLaunchedWork, pi, ctx } = setup({ entries: [
+			rawMessage("call", "", { message: { role: "assistant", content: [{ type: "toolCall", id: "read-1", name: "Read", arguments: { path: "./skills/alpha/reference.md" } }] } }),
+			observationsRecordedEntry("prior", { observations: [obsA], coversUpToId: "call" }),
+			rawMessage("result", "", { message: { role: "toolResult", toolName: "Read", toolCallId: "read-1", isError: false, content: [{ type: "text", text: "Complete pack of skill text" }] } }),
+			rawMessage("raw-1", "Real session work"),
+		], reflectAfterTokens: 1000 });
+		mockAgents.runObserver.mockResolvedValue([observation("cccccccccccc", { sourceEntryIds: ["result"] })]);
+
+		fireTurnEnd();
+		await runLaunchedWork();
+
+		const input = mockAgents.runObserver.mock.calls[0]?.[0];
+		expect(input?.chunk).toContain("[text of ./skills/alpha/reference.md left out: skill or rule file]");
+		expect(input?.chunk).not.toContain("Complete pack of skill text");
+		expect(input?.allowedSourceEntryIds).toEqual(["result", "raw-1"]);
+		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, expect.objectContaining({ coversUpToId: "raw-1" }));
+		const recalled = await recallObservationTool.execute("recall-1", { id: "cccccccccccc" }, undefined, undefined, ctx as any);
+		expect(recalled.details?.sourceEntries[0].content).toBe("Complete pack of skill text");
+	});
+
+	it("omits pure bash prints but keeps mixed commands, failures and skill edits", async () => {
+		const calls = [
+			{ id: "print", name: "Bash", arguments: { command: "cd ./skills/alpha && sed -n '1,10p' reference.md" } },
+			{ id: "mixed", name: "bash", arguments: { command: "cat SKILL.md && git diff -- SKILL.md" } },
+			{ id: "edit", name: "edit", arguments: { path: "SKILL.md", oldText: "old", newText: "new" } },
+			{ id: "failed", name: "Read", arguments: { path: "AGENTS.md" } },
+		];
+		const { fireTurnEnd, runLaunchedWork } = setup({ entries: [
+			rawMessage("call", "", { message: { role: "assistant", content: calls.map((call) => ({ type: "toolCall", ...call })) } }),
+			...[
+				["print", "Bash", false, "Skill print body"],
+				["mixed", "bash", false, "Skill body, then real diff"],
+				["edit", "edit", false, "Replaced old with new in SKILL.md"],
+				["failed", "Read", true, "Could not read AGENTS.md"],
+			].map(([id, toolName, isError, text]) => rawMessage(String(id), "", { message: { role: "toolResult", toolName, toolCallId: id, isError, content: [{ type: "text", text }] } })),
+		], reflectAfterTokens: 1000 });
+
+		fireTurnEnd();
+		await runLaunchedWork();
+
+		const chunk = mockAgents.runObserver.mock.calls[0]?.[0].chunk;
+		expect(chunk).toContain("[text of ./skills/alpha/reference.md left out: skill or rule file]");
+		expect(chunk).not.toContain("Skill print body");
+		expect(chunk).toContain("Skill body, then real diff");
+		expect(chunk).toContain("Replaced old with new in SKILL.md");
+		expect(chunk).toContain(`"path":"SKILL.md","oldText":"old","newText":"new"`);
+		expect(chunk).toContain("Could not read AGENTS.md");
+	});
+
+	it("keeps the user's exact words beside a skill and preserves an unclosed block", async () => {
+		const { fireTurnEnd, runLaunchedWork } = setup({ entries: [
+			rawMessage("raw-1", 'Before  \n<skill name="alpha" location="/skills/alpha/SKILL.md">\nSynthetic skill body\n</skill>\n\nAfter <skill name="incomplete">keep me'),
+		], reflectAfterTokens: 1000 });
+
+		fireTurnEnd();
+		await runLaunchedWork();
+
+		const chunk = mockAgents.runObserver.mock.calls[0]?.[0].chunk;
+		expect(chunk).toContain('Before  \n[skill alpha text left out]\n\nAfter <skill name="incomplete">keep me');
+		expect(chunk).not.toContain("Synthetic skill body");
+	});
+
+	it("keeps just the skill names from the repo-skills message", async () => {
+		const { fireTurnEnd, runLaunchedWork } = setup({ entries: [
+			textCustomMessage("skills", "Injected repo skill catalog", { customType: "repo-skills", details: { skills: ["alpha", "beta"] } }),
+			rawMessage("raw-1", "Real session work"),
+		], reflectAfterTokens: 1000 });
+
+		fireTurnEnd();
+		await runLaunchedWork();
+
+		const chunk = mockAgents.runObserver.mock.calls[0]?.[0].chunk;
+		expect(chunk).toContain("[skill alpha text left out]\n[skill beta text left out]");
+		expect(chunk).not.toContain("Injected repo skill catalog");
+	});
+
+	it("advances coverage exactly once across a chunk with only omitted sources", async () => {
+		const { fireTurnEnd, runLaunchedWork, pi, runtime } = setup({ entries: [
+			textCustomMessage("skills", "Injected repo skill catalog", { customType: "repo-skills", details: { skills: ["alpha"] } }),
+			rawMessage("skill-block", '<skill name="beta">Body</skill>'),
+			rawMessage("system", "", { message: { role: "system", content: "", sections: { projectContext: "rules" } } }),
+		], reflectAfterTokens: 1000 });
+
+		fireTurnEnd();
+		await runLaunchedWork();
+
+		expect(pi.appendEntry.mock.calls).toEqual([["om.observer.skipped", { coversUpToId: "system" }]]);
+		expect(mockAgents.runObserver).not.toHaveBeenCalled();
+		fireTurnEnd();
+		expect(runtime.launchConsolidationTask).toHaveBeenCalledTimes(1);
+	});
 
 	it("registers agent_start and turn_end consolidation entrypoints", () => {
 		const entries = [textCustomMessage("raw-1", "aaaaaaaa")];

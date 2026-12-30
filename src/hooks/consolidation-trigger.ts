@@ -9,10 +9,11 @@ import { createUsageAccumulator, type UsageSink, type WorkerUsage, workerFailure
 import { debugLog, withDebugLogContext } from "../debug-log.js";
 import { isTierModel, resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens, workerThinkingLevel as configWorkerThinkingLevel } from "../config.js";
 import type { ConsolidationPhase, ResolveCtx, ResolveResult, Runtime } from "../runtime.js";
-import { serializeSourceAddressedBranchEntries } from "../serialize.js";
+import { serializeObserverInput } from "../observer-input.js";
 import {
 	OM_OBSERVATIONS_DROPPED,
 	OM_OBSERVATIONS_RECORDED,
+	OM_OBSERVER_SKIPPED,
 	OM_REFLECTIONS_RECORDED,
 	OM_WORKER_FAILED,
 	buildObservationsDroppedData,
@@ -602,10 +603,15 @@ async function runObserverStage(
 		sourceEntryIds,
 		estimatedTokens: chunkTokens,
 		truncatedSourceEntryIds,
-	} = serializeSourceAddressedBranchEntries(backlogEntries, { maxTokens: maxChunkTokens });
-	if (!chunk.trim() || sourceEntryIds.length === 0) return "continue";
-	const coversUpToId = sourceEntryIds.at(-1);
-	if (!coversUpToId) return "continue";
+		coverage,
+	} = serializeObserverInput(backlogEntries, entries, maxChunkTokens);
+	if (!coverage) return "continue";
+	const { coversUpToId, omittedOnly } = coverage;
+	if (omittedOnly) {
+		appendEntry(pi, OM_OBSERVER_SKIPPED, { coversUpToId });
+		runtime.observerEmptyBackoff = undefined;
+		return "continue";
+	}
 
 	if (sourceEntryIds.length < backlogEntries.length || truncatedSourceEntryIds.length > 0) {
 		debugLog("observer.chunk_capped", {

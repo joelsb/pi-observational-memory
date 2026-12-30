@@ -145,6 +145,21 @@ describe("compaction hook synchronous catch-up", () => {
 		expect(ctx.ui.notify).not.toHaveBeenCalledWith(expect.stringContaining("keeping them in context"), "info");
 	});
 
+	it("advances over an omitted-only gap without running a catch-up worker", async () => {
+		const entries = laggingBranch();
+		entries.splice(4, 2,
+			rawMessage("skill-body", '<skill name="alpha">Injected body</skill>'),
+			rawMessage("system", "", { message: { role: "system", content: "", sections: { projectContext: "rules" } } }),
+		);
+		const { run, pi } = setup({ entries });
+
+		const result = await run("u2") as any;
+
+		expect(pi.appendEntry.mock.calls).toEqual([["om.observer.skipped", { coversUpToId: "system" }]]);
+		expect(mockAgents.runObserver).not.toHaveBeenCalled();
+		expect(result.compaction.firstKeptEntryId).toBe("u2");
+	});
+
 	it("runs the catch-up observer on the observer stage model and thinking", async () => {
 		mockAgents.runObserver.mockResolvedValueOnce(undefined);
 		const { run, runtime } = setup({ entries: laggingBranch() });

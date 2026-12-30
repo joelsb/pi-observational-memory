@@ -2,6 +2,7 @@ import { estimateEntryTokens } from "../tokens.js";
 import {
 	OM_OBSERVATIONS_DROPPED,
 	OM_OBSERVATIONS_RECORDED,
+	OM_OBSERVER_SKIPPED,
 	OM_REFLECTIONS_RECORDED,
 	type Entry,
 	type V3MemoryCustomType,
@@ -34,8 +35,9 @@ function isNonEmptyArray(value: unknown): value is unknown[] {
 }
 
 function isValidCoverageEntry(entry: Entry, customType: V3MemoryCustomType): entry is Entry & { data: { coversUpToId: string } } {
-	if (entry.type !== "custom" || entry.customType !== customType) return false;
-	if (!isObject(entry.data) || typeof entry.data.coversUpToId !== "string") return false;
+	if (entry.type !== "custom" || !isObject(entry.data) || typeof entry.data.coversUpToId !== "string") return false;
+	if (customType === OM_OBSERVATIONS_RECORDED && entry.customType === OM_OBSERVER_SKIPPED) return true;
+	if (entry.customType !== customType) return false;
 
 	if (customType === OM_OBSERVATIONS_RECORDED) return isNonEmptyArray(entry.data.observations);
 	if (customType === OM_REFLECTIONS_RECORDED) return isNonEmptyArray(entry.data.reflections);

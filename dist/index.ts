@@ -314,6 +314,7 @@ function loadConfig(cwd, env = process.env, lastGood = /* @__PURE__ */ new Map()
 
 // src/session-ledger/types.ts
 var OM_OBSERVATIONS_RECORDED = "om.observations.recorded";
+var OM_OBSERVER_SKIPPED = "om.observer.skipped";
 var OM_REFLECTIONS_RECORDED = "om.reflections.recorded";
 var OM_OBSERVATIONS_DROPPED = "om.observations.dropped";
 var OM_FOLDED = "om.folded";
@@ -406,8 +407,9 @@ function isNonEmptyArray(value) {
   return Array.isArray(value) && value.length > 0;
 }
 function isValidCoverageEntry(entry, customType) {
-  if (entry.type !== "custom" || entry.customType !== customType) return false;
-  if (!isObject(entry.data) || typeof entry.data.coversUpToId !== "string") return false;
+  if (entry.type !== "custom" || !isObject(entry.data) || typeof entry.data.coversUpToId !== "string") return false;
+  if (customType === OM_OBSERVATIONS_RECORDED && entry.customType === OM_OBSERVER_SKIPPED) return true;
+  if (entry.customType !== customType) return false;
   if (customType === OM_OBSERVATIONS_RECORDED) return isNonEmptyArray(entry.data.observations);
   if (customType === OM_REFLECTIONS_RECORDED) return isNonEmptyArray(entry.data.reflections);
   return isNonEmptyArray(entry.data.observationIds);
@@ -1538,14 +1540,14 @@ function createUsageAccumulator() {
   let reported = false;
   const add = (usage) => {
     if (!usage || typeof usage !== "object") return;
-    const record = usage;
+    const record2 = usage;
     for (const field of TOKEN_FIELDS) {
-      const value = finite(record[field]);
+      const value = finite(record2[field]);
       if (value === void 0) continue;
       sum[field] = (sum[field] ?? 0) + value;
       reported = true;
     }
-    const cost = record.cost && typeof record.cost === "object" ? finite(record.cost.total) : void 0;
+    const cost = record2.cost && typeof record2.cost === "object" ? finite(record2.cost.total) : void 0;
     if (cost !== void 0) {
       sum.cost = (sum.cost ?? 0) + cost;
       reported = true;
@@ -1869,10 +1871,15 @@ function serializeSourceAddressedBranchEntries(entries, options = {}) {
   const sourceEntryIds = [];
   const truncatedSourceEntryIds = [];
   let estimatedTokens = 0;
+  let coversUpToId;
+  let hasSubstantive = false;
   for (const entry of entries) {
     if (!entry.id || !isSourceRenderableEntry(entry)) continue;
-    const rendered = serializeBranchEntries([entry]);
-    if (!rendered.trim()) continue;
+    const { text: rendered, omitted } = options.render?.(entry) ?? { text: serializeBranchEntries([entry]) };
+    if (!rendered.trim()) {
+      if (omitted) coversUpToId = entry.id;
+      continue;
+    }
     const label = `[Source entry id: ${entry.id}]`;
     const block = `${label}
 ${rendered}`;
@@ -1886,15 +1893,24 @@ ${rendered}`;
       blocks.push(excerpt);
       sourceEntryIds.push(entry.id);
       truncatedSourceEntryIds.push(entry.id);
-      estimatedTokens = estimateStringTokens(excerpt);
+      coversUpToId = entry.id;
+      hasSubstantive ||= !omitted;
       break;
     }
     blocks.push(block);
     sourceEntryIds.push(entry.id);
+    coversUpToId = entry.id;
+    hasSubstantive ||= !omitted;
     estimatedTokens += blockTokens;
   }
   const text = blocks.join("\n\n");
-  return { text, sourceEntryIds, estimatedTokens: estimateStringTokens(text), truncatedSourceEntryIds };
+  return {
+    text,
+    sourceEntryIds,
+    estimatedTokens: estimateStringTokens(text),
+    truncatedSourceEntryIds,
+    ...options.render && coversUpToId ? { coverage: { coversUpToId, omittedOnly: !hasSubstantive } } : {}
+  };
 }
 function renderRecallMessage(entry) {
   if (!entry.message || typeof entry.message !== "object") return null;
@@ -2097,10 +2113,136 @@ ${conversation}`;
   return Array.from(accumulated.values());
 }
 
+// src/observer-input.ts
+import { posix } from "node:path";
+function record(value) {
+  return value && typeof value === "object" ? value : void 0;
+}
+function isSkillOrRulePath(path) {
+  const components = posix.normalize(path).split("/");
+  const name = components.pop() ?? "";
+  return name === "SKILL.md" || name === "AGENTS.md" || name === "CLAUDE.md" || name === "APPEND_SYSTEM.md" || /^agents-server[^/]*\.md$/.test(name) || name.endsWith(".md") && components.includes("skills");
+}
+function bashPrintPaths(command) {
+  const word = /&&|'[^'\r\n]*'|"[^"$`\\\r\n]*"|[\w/.~@%:+,=\-]+/y;
+  const tokens = [];
+  let position = 0;
+  while (position < command.length) {
+    const start = position;
+    while (command[position] === " " || command[position] === "	") position++;
+    if (position === command.length) break;
+    word.lastIndex = position;
+    const match = word.exec(command);
+    if (!match) return void 0;
+    const token = match[0];
+    if (tokens.length && start === position && token !== "&&" && tokens.at(-1) !== "&&") return void 0;
+    tokens.push(token);
+    position = word.lastIndex;
+  }
+  const unquote = (token) => token.startsWith("'") || token.startsWith('"') ? token.slice(1, -1) : token;
+  let cwd;
+  if (tokens[0] === "cd" && tokens[2] === "&&") {
+    cwd = unquote(tokens[1]);
+    if (!cwd || cwd.startsWith("-")) return void 0;
+    tokens.splice(0, 3);
+  }
+  if (tokens.includes("&&")) return void 0;
+  const [tool, ...args] = tokens.map(unquote);
+  if (tool === "head" || tool === "tail") {
+    if (args[0] === "-n" && /^[+-]?\d+$/.test(args[1] ?? "")) args.splice(0, 2);
+    else if (/^-\d+$/.test(args[0] ?? "")) args.shift();
+  } else if (tool === "sed") {
+    if (args.shift() !== "-n") return void 0;
+    if (args[0] === "-e") args.shift();
+    if (!/^(?:(?:\d+|\$)(?:,(?:\d+|\$))?)?p$/.test(args.shift() ?? "")) return void 0;
+  } else if (tool !== "cat") return void 0;
+  if (args[0] === "--") args.shift();
+  if (!args.length || args.some((path) => !path || path.startsWith("-"))) return void 0;
+  const paths = args.map((path) => cwd && !posix.isAbsolute(path) && !path.startsWith("~/") ? `${cwd}/${path}` : path);
+  return paths.every(isSkillOrRulePath) ? paths : void 0;
+}
+function omitSkillBlocks(text) {
+  const parts = [];
+  let hasOwnText = false;
+  let keptFrom = 0;
+  let next = 0;
+  while (next < text.length) {
+    const open = text.indexOf("<skill", next);
+    if (open === -1) break;
+    next = open + 6;
+    if (!/[\s>]/.test(text[next] ?? "")) continue;
+    const startOfBody = text.indexOf(">", next);
+    if (startOfBody === -1) break;
+    const close = text.indexOf("</skill>", startOfBody + 1);
+    if (close === -1) break;
+    const name = text.slice(next, startOfBody).match(/(?:^|\s)name\s*=\s*(?:"([^"]*)"|'([^']*)')/);
+    const skill = name?.[1] ?? name?.[2];
+    const before = text.slice(keptFrom, open);
+    hasOwnText ||= !!before.trim();
+    parts.push(before, skill ? `[skill ${skill} text left out]` : "[skill text left out]");
+    next = close + 8;
+    keptFrom = next;
+  }
+  if (!parts.length) return { text, omitted: false };
+  const after = text.slice(keptFrom);
+  parts.push(after);
+  return { text: parts.join(""), omitted: !hasOwnText && !after.trim() };
+}
+function serializeObserverInput(entries, branch, maxTokens) {
+  const printPaths = /* @__PURE__ */ new Map();
+  for (const entry of branch) {
+    if (entry.type !== "message") continue;
+    const message = record(entry.message);
+    if (message?.role !== "assistant" || !Array.isArray(message.content)) continue;
+    for (const item of message.content) {
+      const call = record(item);
+      if (call?.type !== "toolCall" || typeof call.id !== "string" || typeof call.name !== "string") continue;
+      const args = record(call.arguments);
+      const name = call.name.toLowerCase();
+      if (name === "read" && typeof args?.path === "string" && isSkillOrRulePath(args.path)) {
+        printPaths.set(call.id, [args.path]);
+      } else if (name === "bash" && typeof args?.command === "string") {
+        const paths = bashPrintPaths(args.command);
+        if (paths) printPaths.set(call.id, paths);
+      }
+    }
+  }
+  return serializeSourceAddressedBranchEntries(entries, { maxTokens, render: (entry) => {
+    if (entry.type === "custom_message" && entry.customType === "repo-skills") {
+      const skills = record(entry.details)?.skills;
+      const names = Array.isArray(skills) ? skills.filter((name) => typeof name === "string" && !!name) : [];
+      return { text: names.length ? names.map((name) => `[skill ${name} text left out]`).join("\n") : "[repo skill text left out]", omitted: true };
+    }
+    const message = entry.type === "message" ? record(entry.message) : void 0;
+    if (message?.role === "system") return { text: "", omitted: true };
+    if (message?.role === "user") {
+      let omitted = false;
+      let substantive = false;
+      const project = (text) => {
+        const result = omitSkillBlocks(text);
+        omitted ||= result.omitted;
+        substantive ||= !result.omitted && !!text.trim();
+        return result.text;
+      };
+      const content = typeof message.content === "string" ? project(message.content) : Array.isArray(message.content) ? message.content.map((block) => {
+        if (block?.type === "text" && typeof block.text === "string") return { ...block, text: project(block.text) };
+        substantive = true;
+        return block;
+      }) : message.content;
+      return { text: serializeBranchEntries([{ ...entry, message: { ...message, content } }]), omitted: omitted && !substantive };
+    }
+    if (message?.role === "toolResult" && message.isError === false && typeof message.toolCallId === "string") {
+      const paths = printPaths.get(message.toolCallId);
+      if (paths) return { text: paths.map((path) => `[text of ${path} left out: skill or rule file]`).join("\n"), omitted: true };
+    }
+    return { text: serializeBranchEntries([entry]) };
+  } });
+}
+
 // src/hooks/compaction-catch-up.ts
 async function catchUpObserver(args) {
   const { pi, runtime, ctx, entries, gap, maxChunks, signal } = args;
-  const result = { chunksRecorded: 0 };
+  const result = { chunksRecorded: 0, chunksSkipped: 0 };
   if (maxChunks <= 0) return result;
   const resolved = await runtime.resolveModel({
     model: ctx.model,
@@ -2117,11 +2259,21 @@ async function catchUpObserver(args) {
   const frontierIndex = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
   let remaining = entries.slice(frontierIndex + 1, gap.lastIndex + 1).filter(isSourceEntry);
   let branch = entries;
+  const advance = (coversUpToId) => {
+    remaining = remaining.slice(remaining.findIndex((entry) => entry.id === coversUpToId) + 1);
+    branch = ctx.sessionManager?.getBranch?.() ?? branch;
+  };
   for (let chunkIndex = 0; chunkIndex < maxChunks && remaining.length > 0; chunkIndex++) {
     if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
-    const { text: chunk, sourceEntryIds, estimatedTokens } = serializeSourceAddressedBranchEntries(remaining, { maxTokens: maxChunkTokens });
-    const coversUpToId = sourceEntryIds.at(-1);
-    if (!chunk.trim() || !coversUpToId) break;
+    const { text: chunk, sourceEntryIds, estimatedTokens, coverage } = serializeObserverInput(remaining, branch, maxChunkTokens);
+    if (!coverage) break;
+    const { coversUpToId, omittedOnly } = coverage;
+    if (omittedOnly) {
+      pi.appendEntry(OM_OBSERVER_SKIPPED, { coversUpToId });
+      result.chunksSkipped++;
+      advance(coversUpToId);
+      continue;
+    }
     const fullMemory = fullProjection(branch);
     const memory = boundWorkerMemory(fullMemory.reflections, fullMemory.observations, resolveWorkerMemoryMaxTokens(runtime.config, contextWindow));
     if (runtime.config.showWorkerNotifications && ctx.hasUI) {
@@ -2168,9 +2320,7 @@ async function catchUpObserver(args) {
     pi.appendEntry(OM_OBSERVATIONS_RECORDED, { ...data, worker: workerRunRecord("observer", resolved.model, thinkingLevel, usage.total()) });
     result.chunksRecorded++;
     debugLog("compaction.catch_up.recorded", { chunkIndex, count: observations.length, coversUpToId });
-    const coveredIndex = entries.findIndex((entry) => entry.id === coversUpToId);
-    remaining = remaining.filter((entry) => entries.indexOf(entry) > coveredIndex);
-    branch = ctx.sessionManager?.getBranch?.() ?? branch;
+    advance(coversUpToId);
   }
   if (remaining.length > 0 && !result.stoppedBecause) result.stoppedBecause = "max_chunks";
   return result;
@@ -2316,7 +2466,7 @@ async function handleCompaction(pi, event, ctx, runtime) {
       signal: event.signal
     });
     debugLog("compaction.catch_up", { ...catchUp, gapEntries: resolution.gap.entryCount, gapTokens: resolution.gap.tokens });
-    if (catchUp.chunksRecorded > 0) {
+    if (catchUp.chunksRecorded > 0 || catchUp.chunksSkipped > 0) {
       entries = ctx.sessionManager?.getBranch?.() ?? entries;
       resolution = resolveCompactionCut(entries, firstKeptEntryId, { maxRetainedTokens, reason });
     }
@@ -3142,8 +3292,8 @@ function observerChunkContextWindow(runtime, ctx, resolved) {
   return Math.min(usablePrimary, usableFallback);
 }
 function workerRecord(runtime, stage, run) {
-  const record = workerRunRecord(stage, run.worker.model, workerThinkingLevel2(runtime, stage, run.worker), run.usage);
-  return run.rotations === void 0 ? record : { ...record, rotations: run.rotations };
+  const record2 = workerRunRecord(stage, run.worker.model, workerThinkingLevel2(runtime, stage, run.worker), run.usage);
+  return run.rotations === void 0 ? record2 : { ...record2, rotations: run.rotations };
 }
 function workerFailureSink(pi, runtime, stage) {
   return (worker, error, next) => {
@@ -3436,11 +3586,16 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
     text: chunk,
     sourceEntryIds,
     estimatedTokens: chunkTokens,
-    truncatedSourceEntryIds
-  } = serializeSourceAddressedBranchEntries(backlogEntries, { maxTokens: maxChunkTokens });
-  if (!chunk.trim() || sourceEntryIds.length === 0) return "continue";
-  const coversUpToId = sourceEntryIds.at(-1);
-  if (!coversUpToId) return "continue";
+    truncatedSourceEntryIds,
+    coverage
+  } = serializeObserverInput(backlogEntries, entries, maxChunkTokens);
+  if (!coverage) return "continue";
+  const { coversUpToId, omittedOnly } = coverage;
+  if (omittedOnly) {
+    appendEntry(pi, OM_OBSERVER_SKIPPED, { coversUpToId });
+    runtime.observerEmptyBackoff = void 0;
+    return "continue";
+  }
   if (sourceEntryIds.length < backlogEntries.length || truncatedSourceEntryIds.length > 0) {
     debugLog("observer.chunk_capped", {
       maxChunkTokens,

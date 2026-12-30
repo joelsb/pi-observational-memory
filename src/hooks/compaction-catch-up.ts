@@ -5,9 +5,10 @@ import { createUsageAccumulator, workerFailureRecord, workerRunRecord } from "..
 import { resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens, workerThinkingLevel } from "../config.js";
 import { debugLog } from "../debug-log.js";
 import type { Runtime } from "../runtime.js";
-import { serializeSourceAddressedBranchEntries } from "../serialize.js";
+import { serializeObserverInput } from "../observer-input.js";
 import {
 	OM_OBSERVATIONS_RECORDED,
+	OM_OBSERVER_SKIPPED,
 	OM_WORKER_FAILED,
 	boundWorkerMemory,
 	buildObservationsRecordedData,
@@ -23,6 +24,8 @@ import {
 export type CatchUpResult = {
 	/** Observer chunks that recorded observations. */
 	chunksRecorded: number;
+	/** Chunks that advanced coverage without any worker input. */
+	chunksSkipped: number;
 	/** Why catch-up stopped before covering the whole gap, if it did. */
 	stoppedBecause?: "max_chunks" | "empty" | "error" | "model_unavailable" | "aborted";
 };
@@ -49,7 +52,7 @@ export type CatchUpArgs = {
  */
 export async function catchUpObserver(args: CatchUpArgs): Promise<CatchUpResult> {
 	const { pi, runtime, ctx, entries, gap, maxChunks, signal } = args;
-	const result: CatchUpResult = { chunksRecorded: 0 };
+	const result: CatchUpResult = { chunksRecorded: 0, chunksSkipped: 0 };
 	if (maxChunks <= 0) return result;
 
 	const resolved = await runtime.resolveModel({
@@ -73,13 +76,24 @@ export async function catchUpObserver(args: CatchUpArgs): Promise<CatchUpResult>
 	const frontierIndex = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
 	let remaining = entries.slice(frontierIndex + 1, gap.lastIndex + 1).filter(isSourceEntry);
 	let branch = entries;
+	const advance = (coversUpToId: string): void => {
+		// The marker covers the entire positional prefix, including entries not rendered.
+		remaining = remaining.slice(remaining.findIndex((entry) => entry.id === coversUpToId) + 1);
+		branch = (ctx.sessionManager?.getBranch?.() as Entry[] | undefined) ?? branch;
+	};
 
 	for (let chunkIndex = 0; chunkIndex < maxChunks && remaining.length > 0; chunkIndex++) {
 		if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
 
-		const { text: chunk, sourceEntryIds, estimatedTokens } = serializeSourceAddressedBranchEntries(remaining, { maxTokens: maxChunkTokens });
-		const coversUpToId = sourceEntryIds.at(-1);
-		if (!chunk.trim() || !coversUpToId) break;
+		const { text: chunk, sourceEntryIds, estimatedTokens, coverage } = serializeObserverInput(remaining, branch, maxChunkTokens);
+		if (!coverage) break;
+		const { coversUpToId, omittedOnly } = coverage;
+		if (omittedOnly) {
+			pi.appendEntry(OM_OBSERVER_SKIPPED, { coversUpToId });
+			result.chunksSkipped++;
+			advance(coversUpToId);
+			continue;
+		}
 
 		const fullMemory = fullProjection(branch);
 		const memory = boundWorkerMemory(fullMemory.reflections, fullMemory.observations, resolveWorkerMemoryMaxTokens(runtime.config, contextWindow));
@@ -131,12 +145,7 @@ export async function catchUpObserver(args: CatchUpArgs): Promise<CatchUpResult>
 		result.chunksRecorded++;
 		debugLog("compaction.catch_up.recorded", { chunkIndex, count: observations!.length, coversUpToId });
 
-		// Coverage is positional: everything at or before the marker counts as
-		// covered, including entries the serializer skipped for lack of
-		// renderable content (e.g. an aborted assistant message).
-		const coveredIndex = entries.findIndex((entry) => entry.id === coversUpToId);
-		remaining = remaining.filter((entry) => entries.indexOf(entry) > coveredIndex);
-		branch = (ctx.sessionManager?.getBranch?.() as Entry[] | undefined) ?? branch;
+		advance(coversUpToId);
 	}
 
 	if (remaining.length > 0 && !result.stoppedBecause) result.stoppedBecause = "max_chunks";
