@@ -252,7 +252,9 @@ function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolv
 				modelRegistry: ctx.modelRegistry,
 				hasUI: ctx.hasUI,
 				ui: ctx.ui,
+				signal: consolidationSignal(runtime),
 			}, stage);
+			if (wasAborted(runtime)) return undefined;
 			cached.set(stage, result);
 		}
 		if (result.ok) {
@@ -279,9 +281,11 @@ function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolv
 			modelRegistry: ctx.modelRegistry,
 			hasUI: ctx.hasUI,
 			ui: ctx.ui,
+			signal: consolidationSignal(runtime),
 		};
 		fallbackExclude = failed;
 		const result = await resolveFallbackModel.call(runtime, resolvedCtx, stage, failed);
+		if (wasAborted(runtime)) return undefined;
 		if (!result.ok) {
 			debugLog(`${stage}.fallback_unavailable`, { reason: result.reason });
 			return undefined;
@@ -302,7 +306,9 @@ function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolv
 			modelRegistry: ctx.modelRegistry,
 			hasUI: ctx.hasUI,
 			ui: ctx.ui,
+			signal: consolidationSignal(runtime),
 		}, stage, failedProvider, fallback, fallback ? fallbackExclude : undefined);
+		if (wasAborted(runtime)) return undefined;
 		if (!result.ok) {
 			debugLog(`${stage}.rotation_exhausted`, { reason: result.reason });
 			return undefined;
@@ -360,7 +366,7 @@ async function runStageWithFallback<T>(
 				if (signal?.aborted || current.pooled !== true || !isRotatableError(message) || rotations >= MAX_ROTATIONS) throw error;
 				const failedProvider = (current.model as { provider?: string })?.provider ?? "unknown";
 				const next = await resolver.rotate(stage, failedProvider, current.fallbackUsed === true);
-				if (!next) throw error;
+				if (!next || signal?.aborted) throw error;
 				rotations += 1;
 				const nextProvider = (next.model as { provider?: string })?.provider;
 				onFailure(current, error, nextProvider === undefined ? {} : { rotatedTo: nextProvider });
@@ -383,6 +389,7 @@ async function runStageWithFallback<T>(
 		if (signal?.aborted) throw primaryError;
 		const failedModel = current.model as { provider?: string; id?: string } | undefined;
 		const fallback = current.fallbackUsed === true ? undefined : await resolver.resolveFallback(stage, failedModel);
+		if (signal?.aborted) throw primaryError;
 		if (!fallback) {
 			onFailure(current, primaryError);
 			throw primaryError;
@@ -419,6 +426,7 @@ export type ConsolidationTriggerHooks = {
 };
 
 export function registerConsolidationTrigger(pi: ExtensionAPI, runtime: Runtime, hooks: ConsolidationTriggerHooks = {}): void {
+	let shuttingDown = false;
 	const idleMode = (ctx: ConsolidationCtx): boolean => {
 		runtime.ensureConfig(ctx.cwd);
 		return runtime.config.consolidateWhenIdle === true;
@@ -452,9 +460,14 @@ export function registerConsolidationTrigger(pi: ExtensionAPI, runtime: Runtime,
 			hooks.afterIdleConsolidation(ctx);
 			return;
 		}
-		void launched.finally(() => hooks.afterIdleConsolidation?.(ctx));
+		void launched.finally(() => {
+			if (!shuttingDown) hooks.afterIdleConsolidation?.(ctx);
+		});
 	});
 	pi.on("session_shutdown", (_event: unknown, ctx: ConsolidationCtx) => {
+		// Every shutdown reason invalidates this extension instance after the hook.
+		shuttingDown = true;
+		runtime.abortConsolidation();
 		closeWorkerConnections(debugSessionMetadata(ctx).sessionId);
 	});
 }

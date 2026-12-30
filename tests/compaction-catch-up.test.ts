@@ -8,6 +8,8 @@ vi.mock("../src/agents/observer/agent.js", async (importOriginal) => ({
 }));
 
 import { registerCompactionHook } from "../src/hooks/compaction-hook.js";
+import { registerConsolidationTrigger } from "../src/hooks/consolidation-trigger.js";
+import { Runtime } from "../src/runtime.js";
 import { OM_OBSERVATIONS_RECORDED } from "../src/session-ledger/index.js";
 import { compactionEntry, observation, observationsRecordedEntry, rawMessage, type TestEntry } from "./fixtures/session.js";
 
@@ -57,10 +59,10 @@ function setup(args: {
 	resolveOk?: boolean;
 }) {
 	let entries = [...args.entries];
-	let handler: ((event: unknown, ctx: unknown) => Promise<unknown>) | undefined;
+	const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
 	const pi = {
-		on: vi.fn((_eventName: string, cb: typeof handler) => {
-			handler = cb;
+		on: vi.fn((eventName: string, cb: (event: unknown, ctx: unknown) => unknown) => {
+			handlers.set(eventName, cb);
 		}),
 		appendEntry: vi.fn((customType: string, data: unknown) => {
 			entries = [...entries, {
@@ -73,7 +75,7 @@ function setup(args: {
 			}];
 		}),
 	};
-	const runtime = {
+	const runtime = Object.assign(new Runtime(), {
 		config: {
 			observationsPoolMaxTokens: 20_000,
 			compactionCatchUpMaxChunks: args.maxChunks ?? 2,
@@ -90,8 +92,10 @@ function setup(args: {
 			? { ok: false, reason: "no model" }
 			: { ok: true, model: { provider: "gtr7", id: "memory", contextWindow: 65536 }, apiKey: "key" })),
 		ensureConfig: vi.fn(),
-	};
-	registerCompactionHook(pi as any, runtime as any);
+	});
+	registerCompactionHook(pi as any, runtime);
+	registerConsolidationTrigger(pi as any, runtime);
+	const handler = handlers.get("session_before_compact");
 	if (!handler) throw new Error("compaction handler was not registered");
 	const ctx = {
 		cwd: "/tmp/project",
@@ -108,7 +112,10 @@ function setup(args: {
 		willRetry: false,
 		signal: new AbortController().signal,
 	}, ctx);
-	return { pi, runtime, ctx, run, getEntries: () => entries };
+	return {
+		pi, runtime, ctx, run, getEntries: () => entries,
+		shutdown: () => handlers.get("session_shutdown")!({ type: "session_shutdown", reason: "quit" }, ctx),
+	};
 }
 
 beforeEach(() => {
@@ -143,6 +150,26 @@ describe("compaction hook synchronous catch-up", () => {
 			"info",
 		);
 		expect(ctx.ui.notify).not.toHaveBeenCalledWith(expect.stringContaining("keeping them in context"), "info");
+	});
+
+	it("keeps compaction catch-up on its own signal when background consolidation is cancelled", async () => {
+		const gapObs = observation("cccccccccccc", { sourceEntryIds: ["t1", "a2"], tokenCount: 12 });
+		const { run, pi, runtime, shutdown } = setup({ entries: laggingBranch() });
+		const background = new AbortController();
+		runtime.consolidationAbortController = background;
+		mockAgents.runObserver.mockImplementationOnce(async ({ signal }: { signal: AbortSignal }) => {
+			runtime.consolidationInFlight = true;
+			shutdown();
+			return signal.aborted ? undefined : [gapObs];
+		});
+
+		const result = await run("u2") as any;
+
+		expect(background.signal.aborted).toBe(true);
+		expect(pi.appendEntry.mock.calls).toEqual([["om.observations.recorded", {
+			observations: [gapObs], coversUpToId: "a2", worker: expect.any(Object),
+		}]]);
+		expect(result.compaction.firstKeptEntryId).toBe("u2");
 	});
 
 	it("runs the catch-up observer on the observer stage model and thinking", async () => {

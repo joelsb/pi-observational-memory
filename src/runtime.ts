@@ -126,6 +126,23 @@ export interface ResolveCtx {
 	modelRegistry: any;
 	hasUI: boolean;
 	ui?: { notify: Notify };
+	signal?: AbortSignal;
+}
+
+/** Stop waiting on session-owned auth without interrupting Pi's credential writes. */
+async function awaitLookup<T>(lookup: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) return lookup();
+	signal.throwIfAborted();
+	let abort!: () => void;
+	const cancelled = new Promise<never>((_resolve, reject) => {
+		abort = () => reject(signal.reason);
+		signal.addEventListener("abort", abort, { once: true });
+	});
+	try {
+		return await Promise.race([cancelled, (async () => lookup())()]);
+	} finally {
+		signal.removeEventListener("abort", abort);
+	}
 }
 
 export interface LaunchCtx {
@@ -185,10 +202,13 @@ export class Runtime {
 	 * configured-but-broken fallback both reasons are reported.
 	 */
 	async resolveModel(ctx: ResolveCtx, stage?: MemoryStage): Promise<ResolveResult> {
+		ctx.signal?.throwIfAborted();
 		const pool = stage ? this.stagePool(stage) : undefined;
 		const primary = pool ? await this.resolvePooled(ctx, pool) : await this.resolvePrimaryModel(ctx, stage);
+		ctx.signal?.throwIfAborted();
 		if (primary.ok) return primary;
 		const fallback = await this.resolveFallbackModel(ctx, stage);
+		ctx.signal?.throwIfAborted();
 		if (!fallback.ok) {
 			return this.config.fallbackModel
 				? { ok: false, reason: `${primary.reason}; ${fallback.reason}` }
@@ -211,18 +231,18 @@ export class Runtime {
 	 * pi-multi-pass's multi-pass.json exists; undefined means the stage resolves
 	 * exactly as before. Re-read on every call so ledger and config edits apply.
 	 */
-	stagePool(stage: MemoryStage, now = Date.now()): StagePool | undefined {
+	stagePool(stage: MemoryStage, now = Date.now(), failedAt: ReadonlyMap<string, number> = this.accountFailedAt): StagePool | undefined {
 		const override = stageOverride(this.config, stage);
-		return isTierModel(override) ? this.tierPool(override.tier, now) : undefined;
+		return isTierModel(override) ? this.tierPool(override.tier, now, failedAt) : undefined;
 	}
 
 	/** The fallback's account pool when `fallbackModel` is a tier, otherwise undefined. */
-	fallbackPool(now = Date.now()): StagePool | undefined {
+	fallbackPool(now = Date.now(), failedAt: ReadonlyMap<string, number> = this.accountFailedAt): StagePool | undefined {
 		const target = this.config.fallbackModel;
-		return isTierModel(target) ? this.tierPool(target.tier, now) : undefined;
+		return isTierModel(target) ? this.tierPool(target.tier, now, failedAt) : undefined;
 	}
 
-	private tierPool(tier: string, now: number): StagePool | undefined {
+	private tierPool(tier: string, now: number, failedAt: ReadonlyMap<string, number>): StagePool | undefined {
 		const agentDir = this.agentDir ?? getAgentDir();
 		const multiPass = readMultiPass(agentDir);
 		if (!multiPass) return undefined;
@@ -231,7 +251,7 @@ export class Runtime {
 			tier,
 			chain: this.config.chain,
 			ledger: readExhaustedLedger(agentDir),
-			failedAt: this.accountFailedAt,
+			failedAt,
 			now,
 		});
 	}
@@ -266,17 +286,26 @@ export class Runtime {
 		fallback = false,
 		exclude?: { provider?: string; id?: string },
 	): Promise<ResolveResult> {
-		this.accountFailedAt.set(failedProvider, Date.now());
-		const pool = fallback ? this.fallbackPool() : this.stagePool(stage);
-		if (!pool) return { ok: false, reason: `${fallback ? "fallback" : stage} has no account pool` };
-		const resolved = await this.resolvePooled(ctx, withoutModel(pool, exclude));
-		const next: ResolveResult = resolved.ok && fallback ? { ...resolved, fallbackUsed: true } : resolved;
-		debugLog("resolve.account_rotated", {
-			stage,
-			from: failedProvider,
-			to: next.ok ? (next.model as { provider?: string }).provider : undefined,
-		});
-		return next;
+		ctx.signal?.throwIfAborted();
+		const now = Date.now();
+		// Skip the failed provider for this lookup, but do not commit a cooldown
+		// for a rotation cancelled while looking up the replacement account.
+		const failedAt = new Map(this.accountFailedAt).set(failedProvider, now);
+		try {
+			const pool = fallback ? this.fallbackPool(now, failedAt) : this.stagePool(stage, now, failedAt);
+			if (!pool) return { ok: false, reason: `${fallback ? "fallback" : stage} has no account pool` };
+			const resolved = await this.resolvePooled(ctx, withoutModel(pool, exclude));
+			ctx.signal?.throwIfAborted();
+			const next: ResolveResult = resolved.ok && fallback ? { ...resolved, fallbackUsed: true } : resolved;
+			debugLog("resolve.account_rotated", {
+				stage,
+				from: failedProvider,
+				to: next.ok ? (next.model as { provider?: string }).provider : undefined,
+			});
+			return next;
+		} finally {
+			if (!ctx.signal?.aborted) this.accountFailedAt.set(failedProvider, now);
+		}
 	}
 
 	/**
@@ -344,7 +373,8 @@ export class Runtime {
 
 	/** Apply Pi's request-auth acceptance rule to one already-selected model. */
 	private async resolveCandidate(ctx: ResolveCtx, model: unknown): Promise<ResolveResult> {
-		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+		const auth = await awaitLookup(async () => ctx.modelRegistry.getApiKeyAndHeaders(model), ctx.signal);
+		ctx.signal?.throwIfAborted();
 		const provider = (model as { provider?: string }).provider ?? "unknown";
 		const isOAuth = ctx.modelRegistry.isUsingOAuth?.(model) === true;
 		// `auth.ok === false` is the only unambiguous failure: pi returns it when a
@@ -388,7 +418,8 @@ export class Runtime {
 		// Only attempted when everything else already looks like the ambient shape, so an
 		// ordinary unauthenticated provider still fails on the first call.
 		if (auth.ok === true && !usable && !isOAuth && !resolvedEmptyApiKey && !providerCredentialConfigured) {
-			providerCredentialConfigured = await this.recheckProviderCredential(ctx.modelRegistry, model, provider);
+			providerCredentialConfigured = await this.recheckProviderCredential(ctx.modelRegistry, model, provider, ctx.signal);
+			ctx.signal?.throwIfAborted();
 		}
 		const signsAtRequestTime =
 			auth.ok === true && !isOAuth && !resolvedEmptyApiKey && providerCredentialConfigured;
@@ -434,9 +465,9 @@ export class Runtime {
 	 *
 	 * Implements the second half of pi's own auth gate for the only case that needs it: an
 	 * otherwise-ambient-looking resolution whose provider is missing from a stale or never
-	 * populated availability snapshot. Bounded and rate-limited; never throws.
+	 * populated availability snapshot. Bounded and rate-limited; only throws on run cancellation.
 	 */
-	private async recheckProviderCredential(registry: unknown, model: unknown, provider: string): Promise<boolean> {
+	private async recheckProviderCredential(registry: unknown, model: unknown, provider: string, runSignal?: AbortSignal): Promise<boolean> {
 		const last = this.availabilityRecheckedAt.get(provider);
 		const now = Date.now();
 		if (last !== undefined && now - last < AVAILABILITY_RECHECK_REARM_MS) return false;
@@ -449,9 +480,13 @@ export class Runtime {
 		}
 
 		const controller = new AbortController();
-		const timer = setTimeout(() => controller.abort(), AVAILABILITY_RECHECK_TIMEOUT_MS);
+		const signal = runSignal ? AbortSignal.any([controller.signal, runSignal]) : controller.signal;
 		let refreshError: string | undefined;
 		let timedOut = false;
+		const timer = setTimeout(() => {
+			timedOut = true;
+			controller.abort();
+		}, AVAILABILITY_RECHECK_TIMEOUT_MS);
 		try {
 			// allowNetwork:false — a credential re-check must not wait on a model-catalog fetch.
 			// providers:[provider] — scope the work, and the snapshot writes, to the one provider.
@@ -461,17 +496,10 @@ export class Runtime {
 			// then runs a FULL, network-permitted availability pass. Passing the options is
 			// harmless there, but the work is wider and slower — hence the race below rather
 			// than relying on the abort signal, which that version never sees.
-			await Promise.race([
-				refresh.call(registry, { allowNetwork: false, providers: [provider], signal: controller.signal }),
-				new Promise<void>((resolve) => {
-					controller.signal.addEventListener("abort", () => {
-						timedOut = true;
-						resolve();
-					});
-				}),
-			]);
+			await awaitLookup(() => refresh.call(registry, { allowNetwork: false, providers: [provider], signal }), signal);
 		} catch (error) {
-			refreshError = error instanceof Error ? error.message : String(error);
+			runSignal?.throwIfAborted();
+			if (!timedOut) refreshError = error instanceof Error ? error.message : String(error);
 		} finally {
 			clearTimeout(timer);
 		}

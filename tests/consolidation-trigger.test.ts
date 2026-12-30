@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockAgents = vi.hoisted(() => ({
@@ -15,6 +18,7 @@ vi.mock("../src/agents/dropper/agent.js", () => ({ runDropper: mockAgents.runDro
 
 import { ObserverStreamError } from "../src/agents/observer/agent.js";
 import { registerConsolidationTrigger } from "../src/hooks/consolidation-trigger.js";
+import { Runtime } from "../src/runtime.js";
 import {
 	OM_OBSERVATIONS_DROPPED,
 	OM_OBSERVATIONS_RECORDED,
@@ -165,6 +169,280 @@ function setup(args: {
 		getEntries: () => entries,
 	};
 }
+
+function setupShutdown(entries: TestEntry[] = [textCustomMessage("raw-1", "aaaaaaaa")]) {
+	const runtime = new Runtime();
+	vi.spyOn(runtime, "ensureConfig").mockImplementation(() => {});
+	runtime.config = { ...runtime.config, observeAfterTokens: 1, reflectAfterTokens: 1, showWorkerNotifications: false };
+	const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
+	const pi = {
+		on: (type: string, handler: (event: unknown, ctx: unknown) => void) => handlers.set(type, handler),
+		appendEntry: vi.fn(),
+		events: { emit: vi.fn() },
+	};
+	const ctx = {
+		cwd: "/tmp/project",
+		hasUI: true,
+		ui: { notify: vi.fn() },
+		model: { provider: "primary", id: "model" },
+		modelRegistry: {
+			find: vi.fn((provider: string, id: string) => ({ provider, id })),
+			getApiKeyAndHeaders: vi.fn(async (_model: { provider: string; id: string }): Promise<{ ok: boolean; apiKey?: string }> => ({ ok: true, apiKey: "key" })),
+			refresh: vi.fn(async (_options: { signal: AbortSignal }): Promise<void> => {}),
+		},
+		sessionManager: { getBranch: () => entries },
+	};
+	registerConsolidationTrigger(pi as any, runtime);
+	return {
+		runtime, pi, ctx,
+		turnEnd: () => {
+			handlers.get("turn_end")!({ type: "turn_end" }, ctx);
+			return runtime.consolidationPromise!;
+		},
+		shutdown: (reason = "quit") => handlers.get("session_shutdown")!({ type: "session_shutdown", reason }, ctx),
+	};
+}
+
+function pendingWorker(agent: typeof mockAgents.runObserver) {
+	let rejectCall!: (error: Error) => void;
+	const started = new Promise<AbortSignal>((resolve) => {
+		agent.mockImplementationOnce(({ signal }: { signal: AbortSignal }) => {
+			resolve(signal);
+			return new Promise((_resolve, reject) => { rejectCall = reject; });
+		});
+	});
+	return { started, reject: () => rejectCall(new Error("429 rate limited")) };
+}
+
+describe("shutdown of background consolidation", () => {
+	it("cancels the observer already streaming when print mode quits without failing over or writing memory", async () => {
+		const { runtime, pi, ctx, turnEnd, shutdown } = setupShutdown();
+		runtime.config.fallbackModel = { provider: "fallback", id: "model" };
+		const observer = pendingWorker(mockAgents.runObserver);
+		const run = turnEnd();
+		const signal = await observer.started;
+		shutdown();
+		observer.reject();
+		await run;
+
+		expect(signal.aborted).toBe(true);
+		expect(ctx.modelRegistry.getApiKeyAndHeaders.mock.calls).toEqual([[{ provider: "primary", id: "model" }]]);
+		expect(pi.appendEntry).not.toHaveBeenCalled();
+		expect(ctx.ui.notify).not.toHaveBeenCalled();
+	});
+
+	it("cancels the reflector already streaming at shutdown without saving or starting another stage", async () => {
+		const obs = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], tokenCount: 10 });
+		const { runtime, pi, ctx, turnEnd, shutdown } = setupShutdown([
+			textCustomMessage("raw-1", "aaaaaaaa"),
+			observationsRecordedEntry("om-obs", { observations: [obs], coversUpToId: "raw-1" }),
+		]);
+		runtime.config.fallbackModel = { provider: "fallback", id: "model" };
+		const reflector = pendingWorker(mockAgents.runReflector);
+		const run = turnEnd();
+		const signal = await reflector.started;
+		shutdown("reload");
+		reflector.reject();
+		await run;
+
+		expect(signal.aborted).toBe(true);
+		expect(ctx.modelRegistry.getApiKeyAndHeaders.mock.calls).toEqual([[{ provider: "primary", id: "model" }]]);
+		expect(mockAgents.runDropper).not.toHaveBeenCalled();
+		expect(pi.appendEntry).not.toHaveBeenCalled();
+		expect(ctx.ui.notify).not.toHaveBeenCalled();
+	});
+
+	it("cancels the dropper already streaming at shutdown without dropping memory or retrying", async () => {
+		const obs = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], tokenCount: 10 });
+		const ref = reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"]);
+		const { runtime, pi, ctx, turnEnd, shutdown } = setupShutdown([
+			textCustomMessage("raw-1", "aaaaaaaa"),
+			observationsRecordedEntry("om-obs", { observations: [obs], coversUpToId: "raw-1" }),
+		]);
+		runtime.config.observationsPoolTargetTokens = 5;
+		runtime.config.fallbackModel = { provider: "fallback", id: "model" };
+		mockAgents.runReflector.mockResolvedValueOnce([ref]);
+		const dropper = pendingWorker(mockAgents.runDropper);
+		const run = turnEnd();
+		const signal = await dropper.started;
+		shutdown("fork");
+		dropper.reject();
+		await run;
+
+		expect(signal.aborted).toBe(true);
+		expect(ctx.modelRegistry.getApiKeyAndHeaders.mock.calls).toEqual([
+			[{ provider: "primary", id: "model" }], [{ provider: "primary", id: "model" }],
+		]);
+		expect(pi.appendEntry.mock.calls).toEqual([["om.reflections.recorded", {
+			coversUpToId: "raw-1", reflections: [ref], worker: expect.any(Object),
+		}]]);
+		expect(ctx.ui.notify).not.toHaveBeenCalled();
+	});
+
+	it("does not start the next stage when shutdown arrives between stages", async () => {
+		const prior = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-0"], tokenCount: 10 });
+		const next = observation("bbbbbbbbbbbb", { sourceEntryIds: ["raw-1"], tokenCount: 10 });
+		const { runtime, pi, ctx, turnEnd, shutdown } = setupShutdown([
+			textCustomMessage("raw-0", "aaaa"),
+			observationsRecordedEntry("om-obs", { observations: [prior], coversUpToId: "raw-0" }),
+			textCustomMessage("raw-1", "bbbb"),
+		]);
+		runtime.config.showWorkerNotifications = true;
+		mockAgents.runObserver.mockResolvedValueOnce([next]);
+		pi.appendEntry.mockImplementationOnce(() => queueMicrotask(() => shutdown("resume")));
+		await turnEnd();
+
+		expect(pi.appendEntry.mock.calls).toEqual([["om.observations.recorded", {
+			coversUpToId: "raw-1", observations: [next], worker: expect.any(Object),
+		}]]);
+		expect(ctx.ui.notify).not.toHaveBeenCalledWith(expect.stringContaining("reflector running"), "info");
+		expect(mockAgents.runReflector).not.toHaveBeenCalled();
+	});
+
+	it("still saves the observation after a normal turn in an open session", async () => {
+		const obs = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], tokenCount: 10 });
+		const { pi, turnEnd } = setupShutdown();
+		mockAgents.runObserver.mockResolvedValueOnce([obs]);
+		await turnEnd();
+
+		expect(pi.appendEntry.mock.calls).toEqual([["om.observations.recorded", {
+			coversUpToId: "raw-1", observations: [obs], worker: expect.any(Object),
+		}]]);
+	});
+
+	it("finishes at shutdown while primary auth is pending before the first worker request", async () => {
+		const { runtime, pi, ctx, turnEnd, shutdown } = setupShutdown();
+		runtime.config.fallbackModel = { provider: "fallback", id: "model" };
+		let releaseAuth!: () => void;
+		ctx.modelRegistry.getApiKeyAndHeaders.mockImplementationOnce(() => new Promise((resolve) => {
+			releaseAuth = () => resolve({ ok: false, apiKey: "" });
+		}));
+		const run = turnEnd();
+		shutdown();
+		try {
+			await vi.waitFor(() => expect(runtime.consolidationInFlight).toBe(false), { timeout: 100 });
+		} finally {
+			releaseAuth();
+			await run;
+		}
+
+		expect(ctx.modelRegistry.getApiKeyAndHeaders.mock.calls).toEqual([[{ provider: "primary", id: "model" }]]);
+		expect(mockAgents.runObserver).not.toHaveBeenCalled();
+		expect(pi.appendEntry).not.toHaveBeenCalled();
+		expect(ctx.ui.notify).not.toHaveBeenCalled();
+	});
+
+	it("cancels the fallback stream without a second failure record or warning", async () => {
+		const { runtime, pi, ctx, turnEnd, shutdown } = setupShutdown();
+		runtime.config.fallbackModel = { provider: "fallback", id: "model" };
+		mockAgents.runObserver.mockRejectedValueOnce(new Error("primary unavailable"));
+		const fallback = pendingWorker(mockAgents.runObserver);
+		const run = turnEnd();
+		const signal = await fallback.started;
+		shutdown("new");
+		fallback.reject();
+		await run;
+
+		expect(signal.aborted).toBe(true);
+		expect(mockAgents.runObserver).toHaveBeenCalledTimes(2);
+		expect(pi.appendEntry.mock.calls).toEqual([["om.worker.failed", expect.objectContaining({
+			message: "primary unavailable", fallbackUsed: true,
+		})]]);
+		expect(ctx.ui.notify).toHaveBeenCalledTimes(1);
+	});
+
+	it("finishes at shutdown while fallback auth is pending without retrying or recording failure", async () => {
+		const { runtime, pi, ctx, turnEnd, shutdown } = setupShutdown();
+		runtime.config.fallbackModel = { provider: "fallback", id: "model" };
+		mockAgents.runObserver.mockRejectedValueOnce(new Error("primary unavailable"));
+		let releaseAuth!: () => void;
+		const authStarted = new Promise<void>((started) => {
+			ctx.modelRegistry.getApiKeyAndHeaders.mockResolvedValueOnce({ ok: true, apiKey: "key" });
+			ctx.modelRegistry.getApiKeyAndHeaders.mockImplementationOnce(() => new Promise((resolve) => {
+				releaseAuth = () => resolve({ ok: true, apiKey: "fallback-key" });
+				started();
+			}));
+		});
+		const run = turnEnd();
+		await authStarted;
+		shutdown();
+		try {
+			await vi.waitFor(() => expect(runtime.consolidationInFlight).toBe(false), { timeout: 100 });
+		} finally {
+			releaseAuth();
+			await run;
+		}
+
+		expect(mockAgents.runObserver).toHaveBeenCalledTimes(1);
+		expect(pi.appendEntry).not.toHaveBeenCalled();
+		expect(ctx.ui.notify).not.toHaveBeenCalled();
+	});
+
+	it("cancels the availability refresh when shutdown interrupts an ambient credential check", async () => {
+		const { runtime, pi, ctx, turnEnd, shutdown } = setupShutdown();
+		ctx.modelRegistry.getApiKeyAndHeaders.mockResolvedValueOnce({ ok: true });
+		let releaseRefresh!: () => void;
+		const refreshStarted = new Promise<AbortSignal>((started) => {
+			ctx.modelRegistry.refresh.mockImplementationOnce(({ signal }) => new Promise((resolve) => {
+				releaseRefresh = resolve;
+				started(signal);
+			}));
+		});
+		const run = turnEnd();
+		const signal = await refreshStarted;
+		shutdown();
+		try {
+			await vi.waitFor(() => expect(runtime.consolidationInFlight).toBe(false), { timeout: 100 });
+			expect(signal.aborted).toBe(true);
+		} finally {
+			releaseRefresh();
+			await run;
+		}
+
+		expect(mockAgents.runObserver).not.toHaveBeenCalled();
+		expect(pi.appendEntry).not.toHaveBeenCalled();
+		expect(ctx.ui.notify).not.toHaveBeenCalled();
+	});
+
+	it("finishes at shutdown while rotating accounts without cooling down the failed account", async () => {
+		const { runtime, pi, ctx, turnEnd, shutdown } = setupShutdown();
+		const agentDir = mkdtempSync(join(tmpdir(), "om-shutdown-"));
+		runtime.agentDir = agentDir;
+		runtime.config.observerModel = { tier: "small" };
+		writeFileSync(join(agentDir, "multi-pass.json"), JSON.stringify({
+			pools: [{ name: "pool", baseProvider: "primary", members: ["primary", "secondary"] }],
+			chains: [{ name: "chain", entries: [{ pool: "pool" }] }],
+			tiers: [{ name: "small", models: { primary: "model" } }],
+		}));
+		mockAgents.runObserver.mockRejectedValueOnce(new Error("429 rate limited"));
+		let releaseAuth!: () => void;
+		const authStarted = new Promise<void>((started) => {
+			ctx.modelRegistry.getApiKeyAndHeaders.mockResolvedValueOnce({ ok: true, apiKey: "key" });
+			ctx.modelRegistry.getApiKeyAndHeaders.mockImplementationOnce(() => new Promise((resolve) => {
+				releaseAuth = () => resolve({ ok: true, apiKey: "secondary-key" });
+				started();
+			}));
+		});
+		const run = turnEnd();
+		try {
+			await authStarted;
+			shutdown();
+			await vi.waitFor(() => expect(runtime.consolidationInFlight).toBe(false), { timeout: 100 });
+			expect(runtime.accountFailedAt.size).toBe(0);
+		} finally {
+			releaseAuth?.();
+			await run;
+			rmSync(agentDir, { recursive: true });
+		}
+
+		expect(ctx.modelRegistry.getApiKeyAndHeaders.mock.calls).toEqual([
+			[{ provider: "primary", id: "model" }], [{ provider: "secondary", id: "model" }],
+		]);
+		expect(mockAgents.runObserver).toHaveBeenCalledTimes(1);
+		expect(pi.appendEntry).not.toHaveBeenCalled();
+		expect(ctx.ui.notify).not.toHaveBeenCalled();
+	});
+});
 
 describe("V3 consolidation trigger", () => {
 	const obsA = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], tokenCount: 10 });
@@ -1393,6 +1671,20 @@ describe("consolidateWhenIdle", () => {
 		expect(runtime.abortConsolidation).toHaveBeenCalledTimes(1);
 		expect(runtime.launchConsolidationTask).not.toHaveBeenCalled();
 		expect(ctx.ui.notify).not.toHaveBeenCalled();
+	});
+
+	it("does not start idle-mode compaction after shutdown cancels consolidation", async () => {
+		const observer = pendingWorker(mockAgents.runObserver);
+		const afterIdleConsolidation = vi.fn();
+		const { fireAgentSettled, fire, runLaunchedWork } = setup({ entries: dueEntries, consolidateWhenIdle: true, afterIdleConsolidation });
+		fireAgentSettled();
+		const run = runLaunchedWork();
+		await observer.started;
+		fire("session_shutdown");
+		observer.reject();
+		await run;
+
+		expect(afterIdleConsolidation).not.toHaveBeenCalled();
 	});
 
 	it("calls afterIdleConsolidation once the run finishes, or immediately when nothing is due", async () => {
