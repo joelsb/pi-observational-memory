@@ -3153,7 +3153,7 @@ function workerFailureSink(pi, runtime, stage) {
     if (provider && classifyWorkerError(message) === "auth") pi.events?.emit?.("multi-pass:access-token-rejected", { provider });
   };
 }
-function makeModelResolver(runtime, ctx) {
+function makeModelResolver(runtime, ctx, shutdownSignal) {
   const cached = /* @__PURE__ */ new Map();
   let fallbackActive;
   let fallbackExclude;
@@ -3169,9 +3169,9 @@ function makeModelResolver(runtime, ctx) {
         modelRegistry: ctx.modelRegistry,
         hasUI: ctx.hasUI,
         ui: ctx.ui,
-        signal: consolidationSignal(runtime)
+        signal: shutdownSignal
       }, stage);
-      if (wasAborted(runtime)) return void 0;
+      if (shutdownSignal?.aborted) return void 0;
       cached.set(stage, result);
     }
     if (result.ok) {
@@ -3197,11 +3197,11 @@ function makeModelResolver(runtime, ctx) {
       modelRegistry: ctx.modelRegistry,
       hasUI: ctx.hasUI,
       ui: ctx.ui,
-      signal: consolidationSignal(runtime)
+      signal: shutdownSignal
     };
     fallbackExclude = failed;
     const result = await resolveFallbackModel.call(runtime, resolvedCtx, stage, failed);
-    if (wasAborted(runtime)) return void 0;
+    if (shutdownSignal?.aborted) return void 0;
     if (!result.ok) {
       debugLog(`${stage}.fallback_unavailable`, { reason: result.reason });
       return void 0;
@@ -3221,9 +3221,9 @@ function makeModelResolver(runtime, ctx) {
       modelRegistry: ctx.modelRegistry,
       hasUI: ctx.hasUI,
       ui: ctx.ui,
-      signal: consolidationSignal(runtime)
+      signal: shutdownSignal
     }, stage, failedProvider, fallback, fallback ? fallbackExclude : void 0);
-    if (wasAborted(runtime)) return void 0;
+    if (shutdownSignal?.aborted) return void 0;
     if (!result.ok) {
       debugLog(`${stage}.rotation_exhausted`, { reason: result.reason });
       return void 0;
@@ -3235,7 +3235,7 @@ function makeModelResolver(runtime, ctx) {
     fallbackActive = workerHeadersFor(ctx, { ...result, fallbackUsed: true });
     return fallbackActive;
   };
-  return { resolve, resolveFallback, rotate };
+  return { shutdownSignal, resolve, resolveFallback, rotate };
 }
 var MAX_ROTATIONS = 16;
 async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal, onFailure) {
@@ -3258,7 +3258,7 @@ async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal
         if (signal?.aborted || current.pooled !== true || !isRotatableError(message) || rotations >= MAX_ROTATIONS) throw error;
         const failedProvider = current.model?.provider ?? "unknown";
         const next = await resolver.rotate(stage, failedProvider, current.fallbackUsed === true);
-        if (!next || signal?.aborted) throw error;
+        if (!next || resolver.shutdownSignal?.aborted) throw error;
         rotations += 1;
         const nextProvider = next.model?.provider;
         onFailure(current, error, nextProvider === void 0 ? {} : { rotatedTo: nextProvider });
@@ -3279,7 +3279,7 @@ async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal
     if (signal?.aborted) throw primaryError;
     const failedModel = current.model;
     const fallback = current.fallbackUsed === true ? void 0 : await resolver.resolveFallback(stage, failedModel);
-    if (signal?.aborted) throw primaryError;
+    if (resolver.shutdownSignal?.aborted) throw primaryError;
     if (!fallback) {
       onFailure(current, primaryError);
       throw primaryError;
@@ -3306,14 +3306,14 @@ async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal
   }
 }
 function registerConsolidationTrigger(pi, runtime, hooks = {}) {
-  let shuttingDown = false;
+  const shutdown = new AbortController();
   const idleMode = (ctx) => {
     runtime.ensureConfig(ctx.cwd);
     return runtime.config.consolidateWhenIdle === true;
   };
   pi.on("agent_start", (_event, ctx) => {
     if (!idleMode(ctx)) {
-      maybeLaunchConsolidation(pi, runtime, ctx);
+      maybeLaunchConsolidation(pi, runtime, ctx, shutdown.signal);
       return;
     }
     if (runtime.abortConsolidation?.()) {
@@ -3326,22 +3326,22 @@ function registerConsolidationTrigger(pi, runtime, hooks = {}) {
   });
   pi.on("turn_end", (_event, ctx) => {
     if (idleMode(ctx)) return;
-    maybeLaunchConsolidation(pi, runtime, ctx);
+    maybeLaunchConsolidation(pi, runtime, ctx, shutdown.signal);
   });
   pi.on("agent_settled", (_event, ctx) => {
     if (!idleMode(ctx)) return;
-    const launched = maybeLaunchConsolidation(pi, runtime, ctx);
+    const launched = maybeLaunchConsolidation(pi, runtime, ctx, shutdown.signal);
     if (!hooks.afterIdleConsolidation) return;
     if (!launched) {
       hooks.afterIdleConsolidation(ctx);
       return;
     }
     void launched.finally(() => {
-      if (!shuttingDown) hooks.afterIdleConsolidation?.(ctx);
+      if (!shutdown.signal.aborted) hooks.afterIdleConsolidation?.(ctx);
     });
   });
   pi.on("session_shutdown", (_event, ctx) => {
-    shuttingDown = true;
+    shutdown.abort();
     runtime.abortConsolidation();
     closeWorkerConnections(debugSessionMetadata(ctx).sessionId);
   });
@@ -3356,7 +3356,7 @@ function debugSessionMetadata(ctx) {
     return {};
   }
 }
-function maybeLaunchConsolidation(pi, runtime, ctx) {
+function maybeLaunchConsolidation(pi, runtime, ctx, shutdownSignal) {
   if (runtime.config.passive === true) return void 0;
   if (runtime.consolidationInFlight) return void 0;
   const entries = ctx.sessionManager.getBranch();
@@ -3378,7 +3378,7 @@ function maybeLaunchConsolidation(pi, runtime, ctx) {
     ...sessionMetadata,
     runId
   }, async () => {
-    await runConsolidationPipeline(pi, runtime, consolidationCtx);
+    await runConsolidationPipeline(pi, runtime, consolidationCtx, shutdownSignal);
   }));
 }
 function consolidationSignal(runtime) {
@@ -3387,8 +3387,8 @@ function consolidationSignal(runtime) {
 function wasAborted(runtime) {
   return consolidationSignal(runtime)?.aborted === true;
 }
-async function runConsolidationPipeline(pi, runtime, ctx) {
-  const resolver = makeModelResolver(runtime, ctx);
+async function runConsolidationPipeline(pi, runtime, ctx, shutdownSignal) {
+  const resolver = makeModelResolver(runtime, ctx, shutdownSignal);
   runtime.consolidationPhase = "observer";
   try {
     const observerOutcome = await runObserverStage(pi, runtime, ctx, resolver);

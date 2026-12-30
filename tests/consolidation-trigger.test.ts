@@ -18,6 +18,7 @@ vi.mock("../src/agents/dropper/agent.js", () => ({ runDropper: mockAgents.runDro
 
 import { ObserverStreamError } from "../src/agents/observer/agent.js";
 import { registerConsolidationTrigger } from "../src/hooks/consolidation-trigger.js";
+import observationalMemory from "../src/index.js";
 import { Runtime } from "../src/runtime.js";
 import {
 	OM_OBSERVATIONS_DROPPED,
@@ -170,15 +171,14 @@ function setup(args: {
 	};
 }
 
-function setupShutdown(entries: TestEntry[] = [textCustomMessage("raw-1", "aaaaaaaa")]) {
-	const runtime = new Runtime();
-	vi.spyOn(runtime, "ensureConfig").mockImplementation(() => {});
-	runtime.config = { ...runtime.config, observeAfterTokens: 1, reflectAfterTokens: 1, showWorkerNotifications: false };
+function shutdownHost(entries: TestEntry[] = [textCustomMessage("raw-1", "aaaaaaaa")]) {
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
 	const pi = {
 		on: (type: string, handler: (event: unknown, ctx: unknown) => void) => handlers.set(type, handler),
 		appendEntry: vi.fn(),
 		events: { emit: vi.fn() },
+		registerCommand: vi.fn(),
+		registerTool: vi.fn(),
 	};
 	const ctx = {
 		cwd: "/tmp/project",
@@ -189,18 +189,47 @@ function setupShutdown(entries: TestEntry[] = [textCustomMessage("raw-1", "aaaaa
 			find: vi.fn((provider: string, id: string) => ({ provider, id })),
 			getApiKeyAndHeaders: vi.fn(async (_model: { provider: string; id: string }): Promise<{ ok: boolean; apiKey?: string }> => ({ ok: true, apiKey: "key" })),
 			refresh: vi.fn(async (_options: { signal: AbortSignal }): Promise<void> => {}),
+			hasConfiguredAuth: vi.fn(() => false),
 		},
 		sessionManager: { getBranch: () => entries },
 	};
+	return {
+		pi, ctx,
+		emit: (type: string, details?: object) => handlers.get(type)!({ type, ...details }, ctx),
+	};
+}
+
+function setupShutdown(entries?: TestEntry[]) {
+	const runtime = new Runtime();
+	vi.spyOn(runtime, "ensureConfig").mockImplementation(() => {});
+	runtime.config = { ...runtime.config, observeAfterTokens: 1, reflectAfterTokens: 1, showWorkerNotifications: false };
+	const { pi, ctx, emit } = shutdownHost(entries);
 	registerConsolidationTrigger(pi as any, runtime);
 	return {
 		runtime, pi, ctx,
 		turnEnd: () => {
-			handlers.get("turn_end")!({ type: "turn_end" }, ctx);
+			emit("turn_end");
 			return runtime.consolidationPromise!;
 		},
-		shutdown: (reason = "quit") => handlers.get("session_shutdown")!({ type: "session_shutdown", reason }, ctx),
+		agentStart: () => emit("agent_start"),
+		agentSettled: () => {
+			emit("agent_settled");
+			return runtime.consolidationPromise!;
+		},
+		shutdown: (reason = "quit") => emit("session_shutdown", { reason }),
 	};
+}
+
+function configureWorkerPool(runtime: Runtime): string {
+	const agentDir = mkdtempSync(join(tmpdir(), "om-shutdown-"));
+	runtime.agentDir = agentDir;
+	runtime.config.observerModel = { tier: "small" };
+	writeFileSync(join(agentDir, "multi-pass.json"), JSON.stringify({
+		pools: [{ name: "pool", baseProvider: "primary", members: ["primary", "secondary"] }],
+		chains: [{ name: "chain", entries: [{ pool: "pool" }] }],
+		tiers: [{ name: "small", models: { primary: "model" } }],
+	}));
+	return agentDir;
 }
 
 function pendingWorker(agent: typeof mockAgents.runObserver) {
@@ -310,6 +339,34 @@ describe("shutdown of background consolidation", () => {
 		}]]);
 	});
 
+	it("starts and saves memory in a new session after shutting down the old one in the same process", async () => {
+		const config = vi.spyOn(Runtime.prototype, "ensureConfig").mockImplementation(function (this: Runtime) {
+			this.config = { ...this.config, observeAfterTokens: 1, reflectAfterTokens: 999, showWorkerNotifications: false };
+		});
+		try {
+			const first = shutdownHost();
+			const observer = pendingWorker(mockAgents.runObserver);
+			observationalMemory(first.pi as any);
+			first.emit("turn_end");
+			const signal = await observer.started;
+			first.emit("session_shutdown", { reason: "new" });
+			observer.reject();
+
+			const second = shutdownHost([textCustomMessage("other", "bbbbbbbb")]);
+			const obs = observation("bbbbbbbbbbbb", { sourceEntryIds: ["other"], tokenCount: 10 });
+			mockAgents.runObserver.mockResolvedValueOnce([obs]);
+			observationalMemory(second.pi as any);
+			second.emit("turn_end");
+			await vi.waitFor(() => expect(second.pi.appendEntry.mock.calls).toEqual([["om.observations.recorded", {
+				coversUpToId: "other", observations: [obs], worker: expect.any(Object),
+			}]]), { timeout: 100 });
+			expect(signal.aborted).toBe(true);
+			expect(first.pi.appendEntry).not.toHaveBeenCalled();
+		} finally {
+			config.mockRestore();
+		}
+	});
+
 	it("finishes at shutdown while primary auth is pending before the first worker request", async () => {
 		const { runtime, pi, ctx, turnEnd, shutdown } = setupShutdown();
 		runtime.config.fallbackModel = { provider: "fallback", id: "model" };
@@ -406,14 +463,7 @@ describe("shutdown of background consolidation", () => {
 
 	it("finishes at shutdown while rotating accounts without cooling down the failed account", async () => {
 		const { runtime, pi, ctx, turnEnd, shutdown } = setupShutdown();
-		const agentDir = mkdtempSync(join(tmpdir(), "om-shutdown-"));
-		runtime.agentDir = agentDir;
-		runtime.config.observerModel = { tier: "small" };
-		writeFileSync(join(agentDir, "multi-pass.json"), JSON.stringify({
-			pools: [{ name: "pool", baseProvider: "primary", members: ["primary", "secondary"] }],
-			chains: [{ name: "chain", entries: [{ pool: "pool" }] }],
-			tiers: [{ name: "small", models: { primary: "model" } }],
-		}));
+		const agentDir = configureWorkerPool(runtime);
 		mockAgents.runObserver.mockRejectedValueOnce(new Error("429 rate limited"));
 		let releaseAuth!: () => void;
 		const authStarted = new Promise<void>((started) => {
@@ -441,6 +491,91 @@ describe("shutdown of background consolidation", () => {
 		expect(mockAgents.runObserver).toHaveBeenCalledTimes(1);
 		expect(pi.appendEntry).not.toHaveBeenCalled();
 		expect(ctx.ui.notify).not.toHaveBeenCalled();
+	});
+});
+
+describe("idle pause preserves account handling", () => {
+	it("finishes an ambient credential check during a pause and saves on the next idle run", async () => {
+		const { runtime, pi, ctx, agentStart, agentSettled } = setupShutdown();
+		runtime.config.consolidateWhenIdle = true;
+		ctx.modelRegistry.getApiKeyAndHeaders.mockResolvedValue({ ok: true });
+		let releaseRefresh!: () => void;
+		const refreshStarted = new Promise<void>((started) => {
+			ctx.modelRegistry.refresh.mockImplementationOnce(({ signal }) => new Promise((resolve) => {
+				releaseRefresh = () => {
+					if (!signal.aborted) ctx.modelRegistry.hasConfiguredAuth.mockReturnValue(true);
+					resolve();
+				};
+				started();
+			}));
+		});
+		const paused = agentSettled();
+		await refreshStarted;
+		agentStart();
+		releaseRefresh();
+		await paused;
+		expect(mockAgents.runObserver).not.toHaveBeenCalled();
+
+		const obs = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], tokenCount: 10 });
+		mockAgents.runObserver.mockResolvedValueOnce([obs]);
+		await agentSettled();
+		expect(pi.appendEntry.mock.calls).toEqual([["om.observations.recorded", {
+			coversUpToId: "raw-1", observations: [obs], worker: expect.any(Object),
+		}]]);
+		expect(ctx.modelRegistry.refresh).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps the cooldown and 429 failure record when paused during account rotation", async () => {
+		const { runtime, pi, ctx, agentStart, agentSettled } = setupShutdown();
+		const agentDir = configureWorkerPool(runtime);
+		runtime.config.consolidateWhenIdle = true;
+		mockAgents.runObserver.mockRejectedValueOnce(new Error("429 rate limited"));
+		let releaseAuth!: () => void;
+		const authStarted = new Promise<void>((started) => {
+			ctx.modelRegistry.getApiKeyAndHeaders.mockResolvedValueOnce({ ok: true, apiKey: "key" });
+			ctx.modelRegistry.getApiKeyAndHeaders.mockImplementationOnce(() => new Promise((resolve) => {
+				releaseAuth = () => resolve({ ok: true, apiKey: "secondary-key" });
+				started();
+			}));
+		});
+		try {
+			const paused = agentSettled();
+			await authStarted;
+			agentStart();
+			releaseAuth();
+			await paused;
+			expect(runtime.accountFailedAt.has("primary")).toBe(true);
+			expect(pi.appendEntry.mock.calls).toEqual([["om.worker.failed", expect.objectContaining({
+				provider: "primary", errorClass: "429", rotatedTo: "secondary",
+			})]]);
+		} finally {
+			rmSync(agentDir, { recursive: true });
+		}
+	});
+
+	it("reports the rejected token when paused during fallback auth", async () => {
+		const { runtime, pi, ctx, agentStart, agentSettled } = setupShutdown();
+		runtime.config.consolidateWhenIdle = true;
+		runtime.config.fallbackModel = { provider: "fallback", id: "model" };
+		mockAgents.runObserver.mockRejectedValueOnce(new Error("401 unauthorized"));
+		let releaseAuth!: () => void;
+		const authStarted = new Promise<void>((started) => {
+			ctx.modelRegistry.getApiKeyAndHeaders.mockResolvedValueOnce({ ok: true, apiKey: "key" });
+			ctx.modelRegistry.getApiKeyAndHeaders.mockImplementationOnce(() => new Promise((resolve) => {
+				releaseAuth = () => resolve({ ok: true, apiKey: "fallback-key" });
+				started();
+			}));
+		});
+		const paused = agentSettled();
+		await authStarted;
+		agentStart();
+		releaseAuth();
+		await paused;
+
+		expect(pi.events.emit.mock.calls).toEqual([["multi-pass:access-token-rejected", { provider: "primary" }]]);
+		expect(pi.appendEntry.mock.calls).toEqual([["om.worker.failed", expect.objectContaining({
+			provider: "primary", errorClass: "auth", fallbackUsed: true,
+		})]]);
 	});
 });
 

@@ -223,6 +223,7 @@ function workerFailureSink(pi: ExtensionAPI, runtime: Runtime, stage: Consolidat
 }
 
 type ModelResolver = {
+	shutdownSignal?: AbortSignal;
 	resolve: (stage: ConsolidationPhase) => Promise<ResolvedModel | undefined>;
 	/** Resolve the configured fallback, caching it for the rest of the pass. */
 	resolveFallback: (stage: ConsolidationPhase, failed?: { provider?: string; id?: string }) => Promise<ResolvedModel | undefined>;
@@ -230,7 +231,7 @@ type ModelResolver = {
 	rotate: (stage: ConsolidationPhase, failedProvider: string, fallback: boolean) => Promise<ResolvedModel | undefined>;
 };
 
-function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolver {
+function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx, shutdownSignal?: AbortSignal): ModelResolver {
 	// One resolution per stage per pass: each stage may run on its own model.
 	const cached = new Map<ConsolidationPhase, ResolveResult>();
 	// Once the fallback proves usable, keep it for the rest of the pass so later
@@ -252,9 +253,9 @@ function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolv
 				modelRegistry: ctx.modelRegistry,
 				hasUI: ctx.hasUI,
 				ui: ctx.ui,
-				signal: consolidationSignal(runtime),
+				signal: shutdownSignal,
 			}, stage);
-			if (wasAborted(runtime)) return undefined;
+			if (shutdownSignal?.aborted) return undefined;
 			cached.set(stage, result);
 		}
 		if (result.ok) {
@@ -281,11 +282,11 @@ function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolv
 			modelRegistry: ctx.modelRegistry,
 			hasUI: ctx.hasUI,
 			ui: ctx.ui,
-			signal: consolidationSignal(runtime),
+			signal: shutdownSignal,
 		};
 		fallbackExclude = failed;
 		const result = await resolveFallbackModel.call(runtime, resolvedCtx, stage, failed);
-		if (wasAborted(runtime)) return undefined;
+		if (shutdownSignal?.aborted) return undefined;
 		if (!result.ok) {
 			debugLog(`${stage}.fallback_unavailable`, { reason: result.reason });
 			return undefined;
@@ -306,9 +307,9 @@ function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolv
 			modelRegistry: ctx.modelRegistry,
 			hasUI: ctx.hasUI,
 			ui: ctx.ui,
-			signal: consolidationSignal(runtime),
+			signal: shutdownSignal,
 		}, stage, failedProvider, fallback, fallback ? fallbackExclude : undefined);
-		if (wasAborted(runtime)) return undefined;
+		if (shutdownSignal?.aborted) return undefined;
 		if (!result.ok) {
 			debugLog(`${stage}.rotation_exhausted`, { reason: result.reason });
 			return undefined;
@@ -321,7 +322,7 @@ function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolv
 		return fallbackActive;
 	};
 
-	return { resolve, resolveFallback, rotate };
+	return { shutdownSignal, resolve, resolveFallback, rotate };
 }
 
 /** Upper bound on account rotations in one stage run; the pool itself is the real limit. */
@@ -366,7 +367,7 @@ async function runStageWithFallback<T>(
 				if (signal?.aborted || current.pooled !== true || !isRotatableError(message) || rotations >= MAX_ROTATIONS) throw error;
 				const failedProvider = (current.model as { provider?: string })?.provider ?? "unknown";
 				const next = await resolver.rotate(stage, failedProvider, current.fallbackUsed === true);
-				if (!next || signal?.aborted) throw error;
+				if (!next || resolver.shutdownSignal?.aborted) throw error;
 				rotations += 1;
 				const nextProvider = (next.model as { provider?: string })?.provider;
 				onFailure(current, error, nextProvider === undefined ? {} : { rotatedTo: nextProvider });
@@ -389,7 +390,7 @@ async function runStageWithFallback<T>(
 		if (signal?.aborted) throw primaryError;
 		const failedModel = current.model as { provider?: string; id?: string } | undefined;
 		const fallback = current.fallbackUsed === true ? undefined : await resolver.resolveFallback(stage, failedModel);
-		if (signal?.aborted) throw primaryError;
+		if (resolver.shutdownSignal?.aborted) throw primaryError;
 		if (!fallback) {
 			onFailure(current, primaryError);
 			throw primaryError;
@@ -426,7 +427,9 @@ export type ConsolidationTriggerHooks = {
 };
 
 export function registerConsolidationTrigger(pi: ExtensionAPI, runtime: Runtime, hooks: ConsolidationTriggerHooks = {}): void {
-	let shuttingDown = false;
+	// Each extension instance owns this signal. Pausing an idle worker must
+	// leave credential checks and account failure handling in the open session.
+	const shutdown = new AbortController();
 	const idleMode = (ctx: ConsolidationCtx): boolean => {
 		runtime.ensureConfig(ctx.cwd);
 		return runtime.config.consolidateWhenIdle === true;
@@ -434,7 +437,7 @@ export function registerConsolidationTrigger(pi: ExtensionAPI, runtime: Runtime,
 
 	pi.on("agent_start", (_event: unknown, ctx: ConsolidationCtx) => {
 		if (!idleMode(ctx)) {
-			maybeLaunchConsolidation(pi, runtime, ctx);
+			maybeLaunchConsolidation(pi, runtime, ctx, shutdown.signal);
 			return;
 		}
 		// The session model is about to be called: get memory workers off the
@@ -450,23 +453,23 @@ export function registerConsolidationTrigger(pi: ExtensionAPI, runtime: Runtime,
 	});
 	pi.on("turn_end", (_event: unknown, ctx: ConsolidationCtx) => {
 		if (idleMode(ctx)) return;
-		maybeLaunchConsolidation(pi, runtime, ctx);
+		maybeLaunchConsolidation(pi, runtime, ctx, shutdown.signal);
 	});
 	pi.on("agent_settled", (_event: unknown, ctx: ConsolidationCtx) => {
 		if (!idleMode(ctx)) return;
-		const launched = maybeLaunchConsolidation(pi, runtime, ctx);
+		const launched = maybeLaunchConsolidation(pi, runtime, ctx, shutdown.signal);
 		if (!hooks.afterIdleConsolidation) return;
 		if (!launched) {
 			hooks.afterIdleConsolidation(ctx);
 			return;
 		}
 		void launched.finally(() => {
-			if (!shuttingDown) hooks.afterIdleConsolidation?.(ctx);
+			if (!shutdown.signal.aborted) hooks.afterIdleConsolidation?.(ctx);
 		});
 	});
 	pi.on("session_shutdown", (_event: unknown, ctx: ConsolidationCtx) => {
 		// Every shutdown reason invalidates this extension instance after the hook.
-		shuttingDown = true;
+		shutdown.abort();
 		runtime.abortConsolidation();
 		closeWorkerConnections(debugSessionMetadata(ctx).sessionId);
 	});
@@ -484,7 +487,7 @@ function debugSessionMetadata(ctx: ConsolidationCtx): { sessionId?: string; sess
 }
 
 /** Launch a consolidation run when any stage is due, on the config the calling hook just refreshed. Returns its promise, or undefined when nothing launched. */
-function maybeLaunchConsolidation(pi: ExtensionAPI, runtime: Runtime, ctx: ConsolidationCtx): Promise<void> | undefined {
+function maybeLaunchConsolidation(pi: ExtensionAPI, runtime: Runtime, ctx: ConsolidationCtx, shutdownSignal: AbortSignal): Promise<void> | undefined {
 	if (runtime.config.passive === true) return undefined;
 	if (runtime.consolidationInFlight) return undefined;
 
@@ -509,7 +512,7 @@ function maybeLaunchConsolidation(pi: ExtensionAPI, runtime: Runtime, ctx: Conso
 		...sessionMetadata,
 		runId,
 	}, async () => {
-		await runConsolidationPipeline(pi, runtime, consolidationCtx);
+		await runConsolidationPipeline(pi, runtime, consolidationCtx, shutdownSignal);
 	}));
 }
 
@@ -525,8 +528,9 @@ export async function runConsolidationPipeline(
 	pi: ExtensionAPI,
 	runtime: Runtime,
 	ctx: ConsolidationCtx,
+	shutdownSignal?: AbortSignal,
 ): Promise<void> {
-	const resolver = makeModelResolver(runtime, ctx);
+	const resolver = makeModelResolver(runtime, ctx, shutdownSignal);
 
 	runtime.consolidationPhase = "observer";
 	try {
