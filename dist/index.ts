@@ -3350,7 +3350,7 @@ function workerFailureSink(pi, runtime, stage) {
     if (provider && classifyWorkerError(message) === "auth") pi.events?.emit?.("multi-pass:access-token-rejected", { provider });
   };
 }
-function makeModelResolver(runtime, ctx) {
+function makeModelResolver(runtime, ctx, shutdownSignal) {
   const cached = /* @__PURE__ */ new Map();
   let fallbackActive;
   let fallbackExclude;
@@ -3365,8 +3365,10 @@ function makeModelResolver(runtime, ctx) {
         model: ctx.model,
         modelRegistry: ctx.modelRegistry,
         hasUI: ctx.hasUI,
-        ui: ctx.ui
+        ui: ctx.ui,
+        signal: shutdownSignal
       }, stage);
+      if (shutdownSignal?.aborted) return void 0;
       cached.set(stage, result);
     }
     if (result.ok) {
@@ -3391,10 +3393,12 @@ function makeModelResolver(runtime, ctx) {
       model: ctx.model,
       modelRegistry: ctx.modelRegistry,
       hasUI: ctx.hasUI,
-      ui: ctx.ui
+      ui: ctx.ui,
+      signal: shutdownSignal
     };
     fallbackExclude = failed;
     const result = await resolveFallbackModel.call(runtime, resolvedCtx, stage, failed);
+    if (shutdownSignal?.aborted) return void 0;
     if (!result.ok) {
       debugLog(`${stage}.fallback_unavailable`, { reason: result.reason });
       return void 0;
@@ -3413,8 +3417,10 @@ function makeModelResolver(runtime, ctx) {
       model: ctx.model,
       modelRegistry: ctx.modelRegistry,
       hasUI: ctx.hasUI,
-      ui: ctx.ui
+      ui: ctx.ui,
+      signal: shutdownSignal
     }, stage, failedProvider, fallback, fallback ? fallbackExclude : void 0);
+    if (shutdownSignal?.aborted) return void 0;
     if (!result.ok) {
       debugLog(`${stage}.rotation_exhausted`, { reason: result.reason });
       return void 0;
@@ -3426,7 +3432,7 @@ function makeModelResolver(runtime, ctx) {
     fallbackActive = workerHeadersFor(ctx, { ...result, fallbackUsed: true });
     return fallbackActive;
   };
-  return { resolve, resolveFallback, rotate };
+  return { shutdownSignal, resolve, resolveFallback, rotate };
 }
 var MAX_ROTATIONS = 16;
 async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal, onFailure) {
@@ -3449,7 +3455,7 @@ async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal
         if (signal?.aborted || current.pooled !== true || !isRotatableError(message) || rotations >= MAX_ROTATIONS) throw error;
         const failedProvider = current.model?.provider ?? "unknown";
         const next = await resolver.rotate(stage, failedProvider, current.fallbackUsed === true);
-        if (!next) throw error;
+        if (!next || resolver.shutdownSignal?.aborted) throw error;
         rotations += 1;
         const nextProvider = next.model?.provider;
         onFailure(current, error, nextProvider === void 0 ? {} : { rotatedTo: nextProvider });
@@ -3470,6 +3476,7 @@ async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal
     if (signal?.aborted) throw primaryError;
     const failedModel = current.model;
     const fallback = current.fallbackUsed === true ? void 0 : await resolver.resolveFallback(stage, failedModel);
+    if (resolver.shutdownSignal?.aborted) throw primaryError;
     if (!fallback) {
       onFailure(current, primaryError);
       throw primaryError;
@@ -3496,13 +3503,14 @@ async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal
   }
 }
 function registerConsolidationTrigger(pi, runtime, hooks = {}) {
+  const shutdown = new AbortController();
   const idleMode = (ctx) => {
     runtime.ensureConfig(ctx.cwd);
     return runtime.config.consolidateWhenIdle === true;
   };
   pi.on("agent_start", (_event, ctx) => {
     if (!idleMode(ctx)) {
-      maybeLaunchConsolidation(pi, runtime, ctx);
+      maybeLaunchConsolidation(pi, runtime, ctx, shutdown.signal);
       return;
     }
     if (runtime.abortConsolidation?.()) {
@@ -3515,19 +3523,23 @@ function registerConsolidationTrigger(pi, runtime, hooks = {}) {
   });
   pi.on("turn_end", (_event, ctx) => {
     if (idleMode(ctx)) return;
-    maybeLaunchConsolidation(pi, runtime, ctx);
+    maybeLaunchConsolidation(pi, runtime, ctx, shutdown.signal);
   });
   pi.on("agent_settled", (_event, ctx) => {
     if (!idleMode(ctx)) return;
-    const launched = maybeLaunchConsolidation(pi, runtime, ctx);
+    const launched = maybeLaunchConsolidation(pi, runtime, ctx, shutdown.signal);
     if (!hooks.afterIdleConsolidation) return;
     if (!launched) {
       hooks.afterIdleConsolidation(ctx);
       return;
     }
-    void launched.finally(() => hooks.afterIdleConsolidation?.(ctx));
+    void launched.finally(() => {
+      if (!shutdown.signal.aborted) hooks.afterIdleConsolidation?.(ctx);
+    });
   });
   pi.on("session_shutdown", (_event, ctx) => {
+    shutdown.abort();
+    runtime.abortConsolidation();
     closeWorkerConnections(debugSessionMetadata(ctx).sessionId);
   });
 }
@@ -3541,7 +3553,7 @@ function debugSessionMetadata(ctx) {
     return {};
   }
 }
-function maybeLaunchConsolidation(pi, runtime, ctx) {
+function maybeLaunchConsolidation(pi, runtime, ctx, shutdownSignal) {
   if (runtime.config.passive === true) return void 0;
   if (runtime.consolidationInFlight) return void 0;
   const entries = ctx.sessionManager.getBranch();
@@ -3563,7 +3575,7 @@ function maybeLaunchConsolidation(pi, runtime, ctx) {
     ...sessionMetadata,
     runId
   }, async () => {
-    await runConsolidationPipeline(pi, runtime, consolidationCtx);
+    await runConsolidationPipeline(pi, runtime, consolidationCtx, shutdownSignal);
   }));
 }
 function consolidationSignal(runtime) {
@@ -3572,8 +3584,8 @@ function consolidationSignal(runtime) {
 function wasAborted(runtime) {
   return consolidationSignal(runtime)?.aborted === true;
 }
-async function runConsolidationPipeline(pi, runtime, ctx) {
-  const resolver = makeModelResolver(runtime, ctx);
+async function runConsolidationPipeline(pi, runtime, ctx, shutdownSignal) {
+  const resolver = makeModelResolver(runtime, ctx, shutdownSignal);
   runtime.consolidationPhase = "observer";
   try {
     const observerOutcome = await runObserverStage(pi, runtime, ctx, resolver);
@@ -3909,6 +3921,20 @@ function hasConfiguredProviderCredential(registry, model) {
     return false;
   }
 }
+async function awaitLookup(lookup, signal) {
+  if (!signal) return lookup();
+  signal.throwIfAborted();
+  let abort;
+  const cancelled = new Promise((_resolve, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+  try {
+    return await Promise.race([cancelled, (async () => lookup())()]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
 var Runtime = class {
   config = { ...DEFAULTS };
   lastGoodSettings = /* @__PURE__ */ new Map();
@@ -3955,10 +3981,13 @@ var Runtime = class {
    * configured-but-broken fallback both reasons are reported.
    */
   async resolveModel(ctx, stage) {
+    ctx.signal?.throwIfAborted();
     const pool = stage ? this.stagePool(stage) : void 0;
     const primary = pool ? await this.resolvePooled(ctx, pool) : await this.resolvePrimaryModel(ctx, stage);
+    ctx.signal?.throwIfAborted();
     if (primary.ok) return primary;
     const fallback = await this.resolveFallbackModel(ctx, stage);
+    ctx.signal?.throwIfAborted();
     if (!fallback.ok) {
       return this.config.fallbackModel ? { ok: false, reason: `${primary.reason}; ${fallback.reason}` } : primary;
     }
@@ -3978,16 +4007,16 @@ var Runtime = class {
    * pi-multi-pass's multi-pass.json exists; undefined means the stage resolves
    * exactly as before. Re-read on every call so ledger and config edits apply.
    */
-  stagePool(stage, now = Date.now()) {
+  stagePool(stage, now = Date.now(), failedAt = this.accountFailedAt) {
     const override = stageOverride(this.config, stage);
-    return isTierModel(override) ? this.tierPool(override.tier, now) : void 0;
+    return isTierModel(override) ? this.tierPool(override.tier, now, failedAt) : void 0;
   }
   /** The fallback's account pool when `fallbackModel` is a tier, otherwise undefined. */
-  fallbackPool(now = Date.now()) {
+  fallbackPool(now = Date.now(), failedAt = this.accountFailedAt) {
     const target = this.config.fallbackModel;
-    return isTierModel(target) ? this.tierPool(target.tier, now) : void 0;
+    return isTierModel(target) ? this.tierPool(target.tier, now, failedAt) : void 0;
   }
-  tierPool(tier, now) {
+  tierPool(tier, now, failedAt) {
     const agentDir = this.agentDir ?? getAgentDir3();
     const multiPass = readMultiPass(agentDir);
     if (!multiPass) return void 0;
@@ -3996,7 +4025,7 @@ var Runtime = class {
       tier,
       chain: this.config.chain,
       ledger: readExhaustedLedger(agentDir),
-      failedAt: this.accountFailedAt,
+      failedAt,
       now
     });
   }
@@ -4023,17 +4052,24 @@ var Runtime = class {
    * Writes nothing to disk; pi-multi-pass's files stay read-only.
    */
   async rotateAccount(ctx, stage, failedProvider, fallback = false, exclude) {
-    this.accountFailedAt.set(failedProvider, Date.now());
-    const pool = fallback ? this.fallbackPool() : this.stagePool(stage);
-    if (!pool) return { ok: false, reason: `${fallback ? "fallback" : stage} has no account pool` };
-    const resolved = await this.resolvePooled(ctx, withoutModel(pool, exclude));
-    const next = resolved.ok && fallback ? { ...resolved, fallbackUsed: true } : resolved;
-    debugLog("resolve.account_rotated", {
-      stage,
-      from: failedProvider,
-      to: next.ok ? next.model.provider : void 0
-    });
-    return next;
+    ctx.signal?.throwIfAborted();
+    const now = Date.now();
+    const failedAt = new Map(this.accountFailedAt).set(failedProvider, now);
+    try {
+      const pool = fallback ? this.fallbackPool(now, failedAt) : this.stagePool(stage, now, failedAt);
+      if (!pool) return { ok: false, reason: `${fallback ? "fallback" : stage} has no account pool` };
+      const resolved = await this.resolvePooled(ctx, withoutModel(pool, exclude));
+      ctx.signal?.throwIfAborted();
+      const next = resolved.ok && fallback ? { ...resolved, fallbackUsed: true } : resolved;
+      debugLog("resolve.account_rotated", {
+        stage,
+        from: failedProvider,
+        to: next.ok ? next.model.provider : void 0
+      });
+      return next;
+    } finally {
+      if (!ctx.signal?.aborted) this.accountFailedAt.set(failedProvider, now);
+    }
   }
   /**
    * The effective primary model object for a stage, without auth: the first of
@@ -4089,14 +4125,16 @@ var Runtime = class {
   }
   /** Apply Pi's request-auth acceptance rule to one already-selected model. */
   async resolveCandidate(ctx, model) {
-    const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+    const auth = await awaitLookup(async () => ctx.modelRegistry.getApiKeyAndHeaders(model), ctx.signal);
+    ctx.signal?.throwIfAborted();
     const provider = model.provider ?? "unknown";
     const isOAuth = ctx.modelRegistry.isUsingOAuth?.(model) === true;
     const usable = hasUsableAuth(auth);
     const resolvedEmptyApiKey = typeof auth.apiKey === "string" && auth.apiKey.length === 0;
     let providerCredentialConfigured = hasConfiguredProviderCredential(ctx.modelRegistry, model);
     if (auth.ok === true && !usable && !isOAuth && !resolvedEmptyApiKey && !providerCredentialConfigured) {
-      providerCredentialConfigured = await this.recheckProviderCredential(ctx.modelRegistry, model, provider);
+      providerCredentialConfigured = await this.recheckProviderCredential(ctx.modelRegistry, model, provider, ctx.signal);
+      ctx.signal?.throwIfAborted();
     }
     const signsAtRequestTime = auth.ok === true && !isOAuth && !resolvedEmptyApiKey && providerCredentialConfigured;
     if (!auth.ok || !usable && !signsAtRequestTime) {
@@ -4133,9 +4171,9 @@ var Runtime = class {
    *
    * Implements the second half of pi's own auth gate for the only case that needs it: an
    * otherwise-ambient-looking resolution whose provider is missing from a stale or never
-   * populated availability snapshot. Bounded and rate-limited; never throws.
+   * populated availability snapshot. Bounded and rate-limited; only throws on run cancellation.
    */
-  async recheckProviderCredential(registry, model, provider) {
+  async recheckProviderCredential(registry, model, provider, runSignal) {
     const last = this.availabilityRecheckedAt.get(provider);
     const now = Date.now();
     if (last !== void 0 && now - last < AVAILABILITY_RECHECK_REARM_MS) return false;
@@ -4146,21 +4184,18 @@ var Runtime = class {
       return false;
     }
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), AVAILABILITY_RECHECK_TIMEOUT_MS);
+    const signal = runSignal ? AbortSignal.any([controller.signal, runSignal]) : controller.signal;
     let refreshError;
     let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, AVAILABILITY_RECHECK_TIMEOUT_MS);
     try {
-      await Promise.race([
-        refresh.call(registry, { allowNetwork: false, providers: [provider], signal: controller.signal }),
-        new Promise((resolve) => {
-          controller.signal.addEventListener("abort", () => {
-            timedOut = true;
-            resolve();
-          });
-        })
-      ]);
+      await awaitLookup(() => refresh.call(registry, { allowNetwork: false, providers: [provider], signal }), signal);
     } catch (error) {
-      refreshError = error instanceof Error ? error.message : String(error);
+      runSignal?.throwIfAborted();
+      if (!timedOut) refreshError = error instanceof Error ? error.message : String(error);
     } finally {
       clearTimeout(timer);
     }

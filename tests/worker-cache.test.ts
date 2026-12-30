@@ -5,6 +5,7 @@ import { runDropper } from "../src/agents/dropper/agent.js";
 import { runObserver } from "../src/agents/observer/agent.js";
 import { runReflector } from "../src/agents/reflector/agent.js";
 import { registerConsolidationTrigger } from "../src/hooks/consolidation-trigger.js";
+import { Runtime } from "../src/runtime.js";
 import { observation, reflection } from "./fixtures/session.js";
 
 const SESSION = "01a29d44-cc5b-75d1-b369-6ee09e62974e";
@@ -53,7 +54,7 @@ describe("worker prompt cache key", () => {
 		const cleaned: (string | undefined)[] = [];
 		const unregister = registerSessionResourceCleanup((id) => { cleaned.push(id); });
 		const handlers: Record<string, (event: unknown, ctx: any) => void> = {};
-		registerConsolidationTrigger({ on: vi.fn((name: string, cb: any) => { handlers[name] = cb; }) } as any, {} as any);
+		registerConsolidationTrigger({ on: vi.fn((name: string, cb: any) => { handlers[name] = cb; }) } as any, new Runtime());
 		handlers.session_shutdown?.({}, { sessionManager: { getSessionId: () => SESSION } });
 		unregister();
 		expect(cleaned).toEqual([`om-observer-${SESSION}`, `om-reflector-${SESSION}`, `om-dropper-${SESSION}`]);
