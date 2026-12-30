@@ -322,6 +322,71 @@ describe("V3 consolidation trigger", () => {
 		expect(locked.runtime.launchConsolidationTask).not.toHaveBeenCalled();
 	});
 
+	it("counts the repo-skill note and not the original system or skill text for observation", () => {
+		const { fireTurnEnd, runtime, addEntries } = setup({ entries: [
+			rawMessage("system", "", { message: { role: "system", content: "", sections: { projectContext: "rules".repeat(8000) } } }),
+			textCustomMessage("skills", "guide".repeat(8000), { customType: "repo-skills", details: { skills: ["alpha"] } }),
+			rawMessage("work", "Work"),
+		], observeAfterTokens: 9, reflectAfterTokens: 20_000 });
+
+		fireTurnEnd();
+		expect(runtime.launchConsolidationTask).not.toHaveBeenCalled();
+		addEntries(rawMessage("newer", "More"));
+		fireTurnEnd();
+		expect(runtime.launchConsolidationTask).toHaveBeenCalledOnce();
+	});
+
+	it("counts only the projected source through observation coverage for reflection", async () => {
+		const { fireTurnEnd, runLaunchedWork, runtime, addEntries } = setup({ entries: [
+			rawMessage("raw-1", "Earlier work"),
+			reflectionsRecordedEntry("prior-reflection", { reflections: [refA], coversUpToId: "raw-1" }),
+			rawMessage("skill-block", `<skill name="alpha">${"guide".repeat(8000)}</skill>`),
+			rawMessage("work", "Work"),
+			observationsRecordedEntry("observed-work", { observations: [obsA], coversUpToId: "work" }),
+		], observeAfterTokens: 10_000, reflectAfterTokens: 9 });
+
+		fireTurnEnd();
+		expect(runtime.launchConsolidationTask).not.toHaveBeenCalled();
+		addEntries(rawMessage("newer", "More"));
+		fireTurnEnd();
+		expect(runtime.launchConsolidationTask).not.toHaveBeenCalled();
+		addEntries(observationsRecordedEntry("observed-more", { observations: [obsB], coversUpToId: "newer" }));
+		fireTurnEnd();
+		await runLaunchedWork();
+		expect(mockAgents.runReflector).toHaveBeenCalledOnce();
+	});
+
+	it("does not reintroduce omitted tool text through provider growth", () => {
+		const { fireTurnEnd, runtime, ctx } = setup({ entries: [
+			rawMessage("first-reply", "", { message: { role: "assistant", content: [{ type: "text", text: "Starting work" }], stopReason: "end_turn", usage: { totalTokens: 72_106 } } }),
+			observationsRecordedEntry("prior-observation", { observations: [obsA], coversUpToId: "first-reply" }),
+			reflectionsRecordedEntry("prior-reflection", { reflections: [refA], coversUpToId: "first-reply" }),
+			rawMessage("call", "", { message: { role: "assistant", content: [{ type: "toolCall", id: "read-large", name: "read", arguments: { path: "AGENTS.md" } }] } }),
+			rawMessage("result", "", { message: { role: "toolResult", toolName: "read", toolCallId: "read-large", isError: false, content: [{ type: "text", text: "rules".repeat(8000) }] } }),
+		], observeAfterTokens: 1000, reflectAfterTokens: 1000 });
+		Object.assign(ctx, { getContextUsage: () => ({ tokens: 100_106 }) });
+
+		fireTurnEnd();
+		expect(runtime.launchConsolidationTask).not.toHaveBeenCalled();
+	});
+
+	it("starts provider growth at the first valid assistant reply, not the initial context size", () => {
+		const { fireTurnEnd, runtime, ctx, addEntries } = setup({ entries: [
+			rawMessage("question", "A brief question"),
+			rawMessage("aborted", "", { message: { role: "assistant", content: [], stopReason: "aborted", usage: { totalTokens: 10 } } }),
+			rawMessage("reply", "", { message: { role: "assistant", content: [{ type: "text", text: "A brief reply" }], stopReason: "end_turn", usage: { totalTokens: 72_106 } } }),
+		], observeAfterTokens: 10_000, reflectAfterTokens: 20_000 });
+		let tokens = 72_106;
+		Object.assign(ctx, { getContextUsage: () => ({ tokens }) });
+
+		fireTurnEnd();
+		expect(runtime.launchConsolidationTask).not.toHaveBeenCalled();
+		addEntries(rawMessage("newer", "Another reply"));
+		tokens = 82_106;
+		fireTurnEnd();
+		expect(runtime.launchConsolidationTask).toHaveBeenCalledOnce();
+	});
+
 	it("launches on a due raw backlog even when provider growth since the last compaction is below the threshold", () => {
 		// Coverage stops before the latest compaction, so the provider delta is
 		// measured from the post-compaction baseline (1000 -> 1000 = 0 growth)

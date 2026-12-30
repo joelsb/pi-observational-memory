@@ -1,5 +1,6 @@
 import { posix } from "node:path";
 import { serializeBranchEntries, serializeSourceAddressedBranchEntries, type RenderableEntry } from "./serialize.js";
+import { estimateEntryTokens, estimateStringTokens } from "./tokens.js";
 
 function record(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" ? value as Record<string, unknown> : undefined;
@@ -55,7 +56,7 @@ function bashPrintPaths(command: string): string[] | undefined {
 	return paths.every(isSkillOrRulePath) ? paths : undefined;
 }
 
-function omitSkillBlocks(text: string): { text: string; omitted: boolean } {
+function omitSkillBlocks(text: string): { text: string; omitted: boolean } | undefined {
 	const parts: string[] = [];
 	let hasOwnText = false;
 	let keptFrom = 0;
@@ -77,13 +78,19 @@ function omitSkillBlocks(text: string): { text: string; omitted: boolean } {
 		next = close + 8;
 		keptFrom = next;
 	}
-	if (!parts.length) return { text, omitted: false };
+	if (!parts.length) return undefined;
 	const after = text.slice(keptFrom);
 	parts.push(after);
 	return { text: parts.join(""), omitted: !hasOwnText && !after.trim() };
 }
 
-export function serializeObserverInput(entries: RenderableEntry[], branch: RenderableEntry[], maxTokens?: number) {
+type ProjectedSource = { text: string; omitted: boolean; tokens: number };
+
+function omittedSource(text: string): ProjectedSource {
+	return { text, omitted: true, tokens: estimateStringTokens(text) };
+}
+
+export function createObserverProjection(branch: RenderableEntry[]): (entry: RenderableEntry) => ProjectedSource | undefined {
 	const printPaths = new Map<string, string[]>();
 	for (const entry of branch) {
 		if (entry.type !== "message") continue;
@@ -103,22 +110,24 @@ export function serializeObserverInput(entries: RenderableEntry[], branch: Rende
 		}
 	}
 
-	return serializeSourceAddressedBranchEntries(entries, { maxTokens, render: (entry) => {
+	return (entry) => {
 		if (entry.type === "custom_message" && entry.customType === "repo-skills") {
 			const skills = record(entry.details)?.skills;
 			const names = Array.isArray(skills) ? skills.filter((name): name is string => typeof name === "string" && !!name) : [];
-			return { text: names.length ? names.map((name) => `[skill ${name} text left out]`).join("\n") : "[repo skill text left out]", omitted: true };
+			return omittedSource(names.length ? names.map((name) => `[skill ${name} text left out]`).join("\n") : "[repo skill text left out]");
 		}
 		const message = entry.type === "message" ? record(entry.message) : undefined;
-		if (message?.role === "system") return { text: "", omitted: true };
+		if (message?.role === "system") return omittedSource("");
 		if (message?.role === "user") {
+			let changed = false;
 			let omitted = false;
 			let substantive = false;
 			const project = (text: string): string => {
 				const result = omitSkillBlocks(text);
-				omitted ||= result.omitted;
-				substantive ||= !result.omitted && !!text.trim();
-				return result.text;
+				changed ||= result !== undefined;
+				omitted ||= result?.omitted === true;
+				substantive ||= !result?.omitted && !!text.trim();
+				return result?.text ?? text;
 			};
 			const content = typeof message.content === "string" ? project(message.content)
 				: Array.isArray(message.content) ? message.content.map((block) => {
@@ -126,12 +135,19 @@ export function serializeObserverInput(entries: RenderableEntry[], branch: Rende
 					substantive = true;
 					return block;
 				}) : message.content;
-			return { text: serializeBranchEntries([{ ...entry, message: { ...message, content } }]), omitted: omitted && !substantive };
+			if (!changed) return undefined;
+			const projected = { ...entry, message: { ...message, content } };
+			return { text: serializeBranchEntries([projected]), omitted: omitted && !substantive, tokens: estimateEntryTokens(projected) };
 		}
 		if (message?.role === "toolResult" && message.isError === false && typeof message.toolCallId === "string") {
 			const paths = printPaths.get(message.toolCallId);
-			if (paths) return { text: paths.map((path) => `[text of ${path} left out: skill or rule file]`).join("\n"), omitted: true };
+			if (paths) return omittedSource(paths.map((path) => `[text of ${path} left out: skill or rule file]`).join("\n"));
 		}
-		return { text: serializeBranchEntries([entry]) };
-	} });
+		return undefined;
+	};
+}
+
+export function serializeObserverInput(entries: RenderableEntry[], branch: RenderableEntry[], maxTokens?: number) {
+	const project = createObserverProjection(branch);
+	return serializeSourceAddressedBranchEntries(entries, { maxTokens, render: (entry) => project(entry) ?? { text: serializeBranchEntries([entry]) } });
 }

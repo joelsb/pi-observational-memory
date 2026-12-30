@@ -27,9 +27,6 @@ import {
 	latestCoverageIndex,
 	latestCoverageMarkerId,
 	observationToSummaryLine,
-	realTokensSinceAnchor,
-	rawTokensSinceObservationCoverage,
-	observedTokensSinceReflectionCoverage,
 	reflectionToSummaryLine,
 	type Entry,
 	type Observation,
@@ -37,6 +34,7 @@ import {
 	type V3MemoryCustomType,
 	type WorkerRunRecord,
 } from "../session-ledger/index.js";
+import { observerSourceTokens, reflectorSourceTokens, workerProviderGrowth } from "../session-ledger/worker-progress.js";
 
 type ResolvedModel = Extract<ResolveResult, { ok: true }>;
 
@@ -109,7 +107,7 @@ function stageDue(
 	// of growth), so a due raw backlog always counts.
 	if (rawEstimateFn(entries) >= threshold) return true;
 	if (currentTokens !== undefined) {
-		const real = realTokensSinceAnchor(entries, customType, currentTokens);
+		const real = workerProviderGrowth(entries, customType, currentTokens);
 		if (real !== undefined) return real >= threshold;
 	}
 	// Real delta unmeasurable (no usage baseline, or accounting basis changed) or
@@ -121,13 +119,13 @@ function stageDue(
 /** Stage progress: the larger of the raw uncovered backlog and the provider-reported growth. */
 function stageTokens(entries: Entry[], customType: V3MemoryCustomType, currentTokens: number | undefined, rawEstimateFn: (entries: Entry[]) => number): number {
 	const raw = rawEstimateFn(entries);
-	const real = currentTokens !== undefined ? realTokensSinceAnchor(entries, customType, currentTokens) : undefined;
+	const real = currentTokens !== undefined ? workerProviderGrowth(entries, customType, currentTokens) : undefined;
 	return real !== undefined ? Math.max(raw, real) : raw;
 }
 
 function anyStageDue(entries: Entry[], runtime: Runtime, currentTokens: number | undefined): boolean {
-	return stageDue(entries, runtime, currentTokens, OM_OBSERVATIONS_RECORDED, rawTokensSinceObservationCoverage, runtime.config.observeAfterTokens)
-		|| stageDue(entries, runtime, currentTokens, OM_REFLECTIONS_RECORDED, observedTokensSinceReflectionCoverage, runtime.config.reflectAfterTokens);
+	return stageDue(entries, runtime, currentTokens, OM_OBSERVATIONS_RECORDED, observerSourceTokens, runtime.config.observeAfterTokens)
+		|| stageDue(entries, runtime, currentTokens, OM_REFLECTIONS_RECORDED, reflectorSourceTokens, runtime.config.reflectAfterTokens);
 }
 
 function shouldNotifyWorker(runtime: Runtime, ctx: ConsolidationCtx): boolean {
@@ -555,7 +553,7 @@ async function runObserverStage(
 	resolver: ModelResolver,
 ): Promise<StageOutcome> {
 	const entries = ctx.sessionManager.getBranch() as Entry[];
-	const tokens = stageTokens(entries, OM_OBSERVATIONS_RECORDED, realContextTokens(ctx), rawTokensSinceObservationCoverage);
+	const tokens = stageTokens(entries, OM_OBSERVATIONS_RECORDED, realContextTokens(ctx), observerSourceTokens);
 	if (tokens < runtime.config.observeAfterTokens) return "continue";
 
 	const sessionMetadata = debugSessionMetadata(ctx);
@@ -718,7 +716,7 @@ async function runReflectorStage(
 	resolver: ModelResolver,
 ): Promise<ReflectorStageResult> {
 	const entries = ctx.sessionManager.getBranch() as Entry[];
-	const reflectionTokens = stageTokens(entries, OM_REFLECTIONS_RECORDED, realContextTokens(ctx), observedTokensSinceReflectionCoverage);
+	const reflectionTokens = stageTokens(entries, OM_REFLECTIONS_RECORDED, realContextTokens(ctx), reflectorSourceTokens);
 	if (reflectionTokens < runtime.config.reflectAfterTokens) return { outcome: "continue", sameRunReflections: [] };
 
 	const observationCoverageId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);

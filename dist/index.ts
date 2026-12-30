@@ -457,22 +457,6 @@ function rawTokensAfterIndex(entries, index) {
   }
   return total;
 }
-function rawTokensSinceCoverage(entries, customType) {
-  return rawTokensAfterIndex(entries, latestCoverageIndex(entries, customType));
-}
-function rawTokensSinceObservationCoverage(entries) {
-  return rawTokensSinceCoverage(entries, OM_OBSERVATIONS_RECORDED);
-}
-function observedTokensSinceReflectionCoverage(entries) {
-  const reflectionIndex = latestCoverageIndex(entries, OM_REFLECTIONS_RECORDED);
-  const observationIndex = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
-  if (observationIndex <= reflectionIndex) return 0;
-  let total = 0;
-  for (let i = reflectionIndex + 1; i <= observationIndex; i++) {
-    if (isSourceEntry(entries[i])) total += estimateEntryTokens(entries[i]);
-  }
-  return total;
-}
 function findLastCompactionIndex(entries) {
   for (let i = entries.length - 1; i >= 0; i--) {
     if (entries[i].type === "compaction") return i;
@@ -497,36 +481,27 @@ function validAssistantContextTokens(entry) {
   if (msg.role !== "assistant" || msg.stopReason === "aborted" || msg.stopReason === "error") return void 0;
   return contextTokensFromUsage(msg.usage);
 }
-function realContextTokensAfterCompaction(entries, compactionIdx) {
-  for (let i = compactionIdx + 1; i < entries.length; i++) {
-    const t = validAssistantContextTokens(entries[i]);
-    if (t !== void 0) return t;
+function firstAssistantUsageAfter(entries, index) {
+  for (let i = index + 1; i < entries.length; i++) {
+    const tokens = validAssistantContextTokens(entries[i]);
+    if (tokens !== void 0) return { index: i, tokens };
   }
   return void 0;
 }
-function realContextTokensAtCoverage(entries, coverageIdx) {
-  for (let i = coverageIdx; i >= 0; i--) {
-    const t = validAssistantContextTokens(entries[i]);
-    if (t !== void 0) return t;
+function lastAssistantUsageAtOrBefore(entries, index) {
+  for (let i = index; i >= 0; i--) {
+    const tokens = validAssistantContextTokens(entries[i]);
+    if (tokens !== void 0) return { index: i, tokens };
   }
   return void 0;
 }
-function realTokensSinceAnchor(entries, customType, currentContextTokens) {
+function realTokensSinceAnchor(entries, customType, currentContextTokens, isComparable) {
   const coverageIdx = customType ? latestCoverageIndex(entries, customType) : -1;
   const compactionIdx = findLastCompactionIndex(entries);
-  if (compactionIdx > coverageIdx) {
-    const baseline = realContextTokensAfterCompaction(entries, compactionIdx);
-    if (baseline === void 0) return void 0;
-    const delta = currentContextTokens - baseline;
-    return delta >= 0 ? delta : void 0;
-  }
-  if (coverageIdx >= 0) {
-    const baseline = realContextTokensAtCoverage(entries, coverageIdx);
-    if (baseline === void 0) return void 0;
-    const delta = currentContextTokens - baseline;
-    return delta >= 0 ? delta : void 0;
-  }
-  return Math.max(0, currentContextTokens);
+  const baseline = coverageIdx >= 0 && coverageIdx >= compactionIdx ? lastAssistantUsageAtOrBefore(entries, coverageIdx) : firstAssistantUsageAfter(entries, compactionIdx);
+  if (!baseline) return void 0;
+  const delta = currentContextTokens - baseline.tokens;
+  return delta >= 0 && (delta === 0 || !isComparable || isComparable(baseline.index)) ? delta : void 0;
 }
 function compactionRangeStartIndex(entries) {
   const compactionIndex = findLastCompactionIndex(entries);
@@ -1093,6 +1068,382 @@ function maybeTriggerCompaction(runtime, ctx) {
   }
 }
 
+// src/observer-input.ts
+import { posix } from "node:path";
+
+// src/serialize.ts
+function pad(n) {
+  return n.toString().padStart(2, "0");
+}
+function fmtLocal(d) {
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+function formatTimestamp(v) {
+  if (v === void 0) return "????-??-?? ??:??";
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? "????-??-?? ??:??" : fmtLocal(d);
+}
+function formatRecallTimestamp(...values) {
+  for (const v of values) {
+    if (v === void 0) continue;
+    const d = new Date(v);
+    if (!Number.isNaN(d.getTime())) return fmtLocal(d);
+  }
+  return "Unknown time";
+}
+function textAndPlaceholders(content, options = {}) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "[non-text content omitted]";
+  const parts = [];
+  for (const block of content) {
+    if (!block || typeof block !== "object") {
+      parts.push("[non-text content omitted]");
+      continue;
+    }
+    if (block.type === "text" && typeof block.text === "string") {
+      parts.push(block.text);
+      continue;
+    }
+    if (block.type === "thinking") {
+      if (options.omitRedactedThinking && block.redacted === true) continue;
+      if (options.includeThinking && typeof block.thinking === "string") {
+        parts.push(`[thinking: ${block.thinking}]`);
+        continue;
+      }
+      parts.push("[non-text content omitted]");
+      continue;
+    }
+    if (block.type === "toolCall" && typeof block.name === "string") {
+      parts.push(`[${block.name}(${JSON.stringify(block.arguments ?? {})})]`);
+      continue;
+    }
+    parts.push("[non-text content omitted]");
+  }
+  return parts.join("\n");
+}
+function textOnly(content) {
+  if (content == null) return "";
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n");
+}
+function serializeConversation(messages) {
+  return messages.map((msg) => {
+    const time = formatTimestamp(msg.timestamp);
+    if (msg.role === "user") {
+      const text2 = textOnly(msg.content);
+      return `[User @ ${time}]: ${text2}`;
+    }
+    if (msg.role === "assistant") {
+      const body = textAndPlaceholders(msg.content, {
+        includeThinking: true,
+        omitRedactedThinking: true
+      }).split("\n").filter(Boolean).join("\n");
+      if (!body) return null;
+      return `[Assistant @ ${time}]: ${body}`;
+    }
+    const text = textOnly(msg.content);
+    return `[Tool result for ${msg.toolName} @ ${time}]: ${text}`;
+  }).filter((line) => line !== null).join("\n\n");
+}
+function nowTimestamp() {
+  return fmtLocal(/* @__PURE__ */ new Date());
+}
+var MAX_RECORD_CONTENT_CHARS = 1e4;
+function truncateRecordContent(content) {
+  if (content.length <= MAX_RECORD_CONTENT_CHARS) return content;
+  const head = content.slice(0, MAX_RECORD_CONTENT_CHARS);
+  const dropped = content.length - MAX_RECORD_CONTENT_CHARS;
+  return `${head} \u2026 [truncated ${dropped} chars]`;
+}
+function renderCustomMessage(entry, options) {
+  const time = options.recallFormat ? formatRecallTimestamp(entry.timestamp) : formatTimestamp(entry.timestamp);
+  const text = options.recallFormat ? textAndPlaceholders(entry.content) : typeof entry.content === "string" ? entry.content : Array.isArray(entry.content) ? entry.content.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n") : "";
+  if (options.recallFormat) {
+    const origin = entry.customType ? `Custom message (${entry.customType})` : "Custom message";
+    return `[${origin} @ ${time}]: ${text}`;
+  }
+  const tag = entry.customType ? `Custom (${entry.customType})` : "Custom";
+  return `[${tag} @ ${time}]: ${text}`;
+}
+function serializeBranchEntries(entries) {
+  const blocks = [];
+  for (const entry of entries) {
+    if (entry.type === "message" && entry.message) {
+      const part = serializeConversation([entry.message]);
+      if (part) blocks.push(part);
+      continue;
+    }
+    if (entry.type === "custom_message") {
+      blocks.push(renderCustomMessage(entry, { recallFormat: false }));
+      continue;
+    }
+    if (entry.type === "branch_summary" && typeof entry.summary === "string") {
+      const time = formatTimestamp(entry.timestamp);
+      blocks.push(`[Branch summary @ ${time}]: ${entry.summary}`);
+    }
+  }
+  return blocks.join("\n\n");
+}
+var SOURCE_OMISSION_MARKER = "\n\n[\u2026 middle omitted: source exceeds observer input budget; original source remains in the session ledger \u2026]\n\n";
+function truncateSourceBlockToTokenBudget(label, rendered, maxTokens) {
+  const required = `${label}
+${SOURCE_OMISSION_MARKER}`;
+  if (estimateStringTokens(required) > maxTokens) return void 0;
+  const full = `${label}
+${rendered}`;
+  if (estimateStringTokens(full) <= maxTokens) return full;
+  const maxChars = Math.max(1, maxTokens * 4);
+  const fixed = `${label}
+${SOURCE_OMISSION_MARKER}`;
+  const retainedChars = maxChars - fixed.length;
+  const headChars = Math.ceil(retainedChars / 2);
+  const tailChars = retainedChars - headChars;
+  return `${label}
+${rendered.slice(0, headChars)}${SOURCE_OMISSION_MARKER}${tailChars > 0 ? rendered.slice(-tailChars) : ""}`;
+}
+function isSourceRenderableEntry(entry) {
+  return entry.type === "message" || entry.type === "custom_message" || entry.type === "branch_summary";
+}
+function serializeSourceAddressedBranchEntries(entries, options = {}) {
+  const blocks = [];
+  const sourceEntryIds = [];
+  const truncatedSourceEntryIds = [];
+  let estimatedTokens = 0;
+  let coversUpToId;
+  let hasSubstantive = false;
+  for (const entry of entries) {
+    if (!entry.id || !isSourceRenderableEntry(entry)) continue;
+    const { text: rendered, omitted } = options.render?.(entry) ?? { text: serializeBranchEntries([entry]) };
+    if (!rendered.trim()) {
+      if (omitted) coversUpToId = entry.id;
+      continue;
+    }
+    const label = `[Source entry id: ${entry.id}]`;
+    const block = `${label}
+${rendered}`;
+    const separator = blocks.length > 0 ? "\n\n" : "";
+    const blockTokens = estimateStringTokens(`${separator}${block}`);
+    const maxTokens = options.maxTokens;
+    if (maxTokens !== void 0 && estimatedTokens + blockTokens > maxTokens) {
+      if (blocks.length > 0) break;
+      const excerpt = truncateSourceBlockToTokenBudget(label, rendered, maxTokens);
+      if (!excerpt) break;
+      blocks.push(excerpt);
+      sourceEntryIds.push(entry.id);
+      truncatedSourceEntryIds.push(entry.id);
+      coversUpToId = entry.id;
+      hasSubstantive ||= !omitted;
+      break;
+    }
+    blocks.push(block);
+    sourceEntryIds.push(entry.id);
+    coversUpToId = entry.id;
+    hasSubstantive ||= !omitted;
+    estimatedTokens += blockTokens;
+  }
+  const text = blocks.join("\n\n");
+  return {
+    text,
+    sourceEntryIds,
+    estimatedTokens: estimateStringTokens(text),
+    truncatedSourceEntryIds,
+    ...options.render && coversUpToId ? { coverage: { coversUpToId, omittedOnly: !hasSubstantive } } : {}
+  };
+}
+function renderRecallMessage(entry) {
+  if (!entry.message || typeof entry.message !== "object") return null;
+  const msg = entry.message;
+  const time = formatRecallTimestamp(msg.timestamp, entry.timestamp);
+  if (msg.role === "user") {
+    return `[User @ ${time}]: ${textAndPlaceholders(msg.content)}`;
+  }
+  if (msg.role === "assistant") {
+    const body = textAndPlaceholders(msg.content, {
+      includeThinking: true,
+      omitRedactedThinking: true
+    }).split("\n").filter(Boolean).join("\n");
+    if (!body) return null;
+    return `[Assistant @ ${time}]: ${body}`;
+  }
+  return `[Tool result: ${msg.toolName} @ ${time}]: ${textAndPlaceholders(msg.content)}`;
+}
+function renderRecallSourceEntry(entry) {
+  if (entry.type === "message") return renderRecallMessage(entry);
+  if (entry.type === "custom_message") return renderCustomMessage(entry, { recallFormat: true });
+  if (entry.type === "branch_summary" && typeof entry.summary === "string") {
+    const time = formatRecallTimestamp(entry.timestamp);
+    return `[Branch summary @ ${time}]: ${entry.summary}`;
+  }
+  return null;
+}
+function renderRecallSourceEntries(entries) {
+  return entries.map(renderRecallSourceEntry).filter((block) => block !== null && block.trim().length > 0).join("\n\n");
+}
+
+// src/observer-input.ts
+function record(value) {
+  return value && typeof value === "object" ? value : void 0;
+}
+function isSkillOrRulePath(path) {
+  const components = posix.normalize(path).split("/");
+  const name = components.pop() ?? "";
+  return name === "SKILL.md" || name === "AGENTS.md" || name === "CLAUDE.md" || name === "APPEND_SYSTEM.md" || /^agents-server[^/]*\.md$/.test(name) || name.endsWith(".md") && components.includes("skills");
+}
+function bashPrintPaths(command) {
+  const word = /&&|'[^'\r\n]*'|"[^"$`\\\r\n]*"|[\w/.~@%:+,=\-]+/y;
+  const tokens = [];
+  let position = 0;
+  while (position < command.length) {
+    const start = position;
+    while (command[position] === " " || command[position] === "	") position++;
+    if (position === command.length) break;
+    word.lastIndex = position;
+    const match = word.exec(command);
+    if (!match) return void 0;
+    const token = match[0];
+    if (tokens.length && start === position && token !== "&&" && tokens.at(-1) !== "&&") return void 0;
+    tokens.push(token);
+    position = word.lastIndex;
+  }
+  const unquote = (token) => token.startsWith("'") || token.startsWith('"') ? token.slice(1, -1) : token;
+  let cwd;
+  if (tokens[0] === "cd" && tokens[2] === "&&") {
+    cwd = unquote(tokens[1]);
+    if (!cwd || cwd.startsWith("-")) return void 0;
+    tokens.splice(0, 3);
+  }
+  if (tokens.includes("&&")) return void 0;
+  const [tool, ...args] = tokens.map(unquote);
+  if (tool === "head" || tool === "tail") {
+    if (args[0] === "-n" && /^[+-]?\d+$/.test(args[1] ?? "")) args.splice(0, 2);
+    else if (/^-\d+$/.test(args[0] ?? "")) args.shift();
+  } else if (tool === "sed") {
+    if (args.shift() !== "-n") return void 0;
+    if (args[0] === "-e") args.shift();
+    if (!/^(?:(?:\d+|\$)(?:,(?:\d+|\$))?)?p$/.test(args.shift() ?? "")) return void 0;
+  } else if (tool !== "cat") return void 0;
+  if (args[0] === "--") args.shift();
+  if (!args.length || args.some((path) => !path || path.startsWith("-"))) return void 0;
+  const paths = args.map((path) => cwd && !posix.isAbsolute(path) && !path.startsWith("~/") ? `${cwd}/${path}` : path);
+  return paths.every(isSkillOrRulePath) ? paths : void 0;
+}
+function omitSkillBlocks(text) {
+  const parts = [];
+  let hasOwnText = false;
+  let keptFrom = 0;
+  let next = 0;
+  while (next < text.length) {
+    const open = text.indexOf("<skill", next);
+    if (open === -1) break;
+    next = open + 6;
+    if (!/[\s>]/.test(text[next] ?? "")) continue;
+    const startOfBody = text.indexOf(">", next);
+    if (startOfBody === -1) break;
+    const close = text.indexOf("</skill>", startOfBody + 1);
+    if (close === -1) break;
+    const name = text.slice(next, startOfBody).match(/(?:^|\s)name\s*=\s*(?:"([^"]*)"|'([^']*)')/);
+    const skill = name?.[1] ?? name?.[2];
+    const before = text.slice(keptFrom, open);
+    hasOwnText ||= !!before.trim();
+    parts.push(before, skill ? `[skill ${skill} text left out]` : "[skill text left out]");
+    next = close + 8;
+    keptFrom = next;
+  }
+  if (!parts.length) return void 0;
+  const after = text.slice(keptFrom);
+  parts.push(after);
+  return { text: parts.join(""), omitted: !hasOwnText && !after.trim() };
+}
+function omittedSource(text) {
+  return { text, omitted: true, tokens: estimateStringTokens(text) };
+}
+function createObserverProjection(branch) {
+  const printPaths = /* @__PURE__ */ new Map();
+  for (const entry of branch) {
+    if (entry.type !== "message") continue;
+    const message = record(entry.message);
+    if (message?.role !== "assistant" || !Array.isArray(message.content)) continue;
+    for (const item of message.content) {
+      const call = record(item);
+      if (call?.type !== "toolCall" || typeof call.id !== "string" || typeof call.name !== "string") continue;
+      const args = record(call.arguments);
+      const name = call.name.toLowerCase();
+      if (name === "read" && typeof args?.path === "string" && isSkillOrRulePath(args.path)) {
+        printPaths.set(call.id, [args.path]);
+      } else if (name === "bash" && typeof args?.command === "string") {
+        const paths = bashPrintPaths(args.command);
+        if (paths) printPaths.set(call.id, paths);
+      }
+    }
+  }
+  return (entry) => {
+    if (entry.type === "custom_message" && entry.customType === "repo-skills") {
+      const skills = record(entry.details)?.skills;
+      const names = Array.isArray(skills) ? skills.filter((name) => typeof name === "string" && !!name) : [];
+      return omittedSource(names.length ? names.map((name) => `[skill ${name} text left out]`).join("\n") : "[repo skill text left out]");
+    }
+    const message = entry.type === "message" ? record(entry.message) : void 0;
+    if (message?.role === "system") return omittedSource("");
+    if (message?.role === "user") {
+      let changed = false;
+      let omitted = false;
+      let substantive = false;
+      const project = (text) => {
+        const result = omitSkillBlocks(text);
+        changed ||= result !== void 0;
+        omitted ||= result?.omitted === true;
+        substantive ||= !result?.omitted && !!text.trim();
+        return result?.text ?? text;
+      };
+      const content = typeof message.content === "string" ? project(message.content) : Array.isArray(message.content) ? message.content.map((block) => {
+        if (block?.type === "text" && typeof block.text === "string") return { ...block, text: project(block.text) };
+        substantive = true;
+        return block;
+      }) : message.content;
+      if (!changed) return void 0;
+      const projected = { ...entry, message: { ...message, content } };
+      return { text: serializeBranchEntries([projected]), omitted: omitted && !substantive, tokens: estimateEntryTokens(projected) };
+    }
+    if (message?.role === "toolResult" && message.isError === false && typeof message.toolCallId === "string") {
+      const paths = printPaths.get(message.toolCallId);
+      if (paths) return omittedSource(paths.map((path) => `[text of ${path} left out: skill or rule file]`).join("\n"));
+    }
+    return void 0;
+  };
+}
+function serializeObserverInput(entries, branch, maxTokens) {
+  const project = createObserverProjection(branch);
+  return serializeSourceAddressedBranchEntries(entries, { maxTokens, render: (entry) => project(entry) ?? { text: serializeBranchEntries([entry]) } });
+}
+
+// src/session-ledger/worker-progress.ts
+function estimateObserverRange(entries, after, through) {
+  if (through <= after) return 0;
+  const project = createObserverProjection(entries);
+  let tokens = 0;
+  for (let i = after + 1; i <= through; i++) {
+    const entry = entries[i];
+    if (isSourceEntry(entry)) tokens += project(entry)?.tokens ?? estimateEntryTokens(entry);
+  }
+  return tokens;
+}
+function observerSourceTokens(entries) {
+  return estimateObserverRange(entries, latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED), entries.length - 1);
+}
+function reflectorSourceTokens(entries) {
+  return estimateObserverRange(entries, latestCoverageIndex(entries, OM_REFLECTIONS_RECORDED), latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED));
+}
+function workerProviderGrowth(entries, stage, currentTokens) {
+  return realTokensSinceAnchor(entries, stage, currentTokens, (anchorIndex) => {
+    const project = createObserverProjection(entries);
+    for (let i = anchorIndex + 1; i < entries.length; i++) {
+      if (isSourceEntry(entries[i]) && project(entries[i])) return false;
+    }
+    return true;
+  });
+}
+
 // src/commands/status.ts
 function pct(current, total) {
   return total > 0 ? Math.round(current / total * 100) : 0;
@@ -1155,8 +1506,8 @@ function registerStatusCommand(pi, runtime) {
         `Reflections:  ${folded.reflections.length} recorded / ${visible.reflections.length} visible`,
         [addedSuffix(drift.reflectionsOnlyInFull.length)]
       );
-      const obsProgress = rawTokensSinceObservationCoverage(entries);
-      const reflectionProgress = observedTokensSinceReflectionCoverage(entries);
+      const obsProgress = observerSourceTokens(entries);
+      const reflectionProgress = reflectorSourceTokens(entries);
       const compactionProgress2 = compactionProgress(runtime, entries);
       const unobservedSinceCompaction = Math.max(0, rawTokensSinceLastCompaction(entries) - observedTokensSinceLastCompaction(entries));
       const contextWindow = typeof ctx.model?.contextWindow === "number" ? ctx.model.contextWindow : void 0;
@@ -1732,216 +2083,6 @@ Timestamp format: "YYYY-MM-DD HH:MM" (local time, 24-hour, to the minute). This 
 
 Remember: these observations are the assistant's ONLY memory of this chunk once the raw messages fall out of context. Make them count.`;
 
-// src/serialize.ts
-function pad(n) {
-  return n.toString().padStart(2, "0");
-}
-function fmtLocal(d) {
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-function formatTimestamp(v) {
-  if (v === void 0) return "????-??-?? ??:??";
-  const d = new Date(v);
-  return Number.isNaN(d.getTime()) ? "????-??-?? ??:??" : fmtLocal(d);
-}
-function formatRecallTimestamp(...values) {
-  for (const v of values) {
-    if (v === void 0) continue;
-    const d = new Date(v);
-    if (!Number.isNaN(d.getTime())) return fmtLocal(d);
-  }
-  return "Unknown time";
-}
-function textAndPlaceholders(content, options = {}) {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "[non-text content omitted]";
-  const parts = [];
-  for (const block of content) {
-    if (!block || typeof block !== "object") {
-      parts.push("[non-text content omitted]");
-      continue;
-    }
-    if (block.type === "text" && typeof block.text === "string") {
-      parts.push(block.text);
-      continue;
-    }
-    if (block.type === "thinking") {
-      if (options.omitRedactedThinking && block.redacted === true) continue;
-      if (options.includeThinking && typeof block.thinking === "string") {
-        parts.push(`[thinking: ${block.thinking}]`);
-        continue;
-      }
-      parts.push("[non-text content omitted]");
-      continue;
-    }
-    if (block.type === "toolCall" && typeof block.name === "string") {
-      parts.push(`[${block.name}(${JSON.stringify(block.arguments ?? {})})]`);
-      continue;
-    }
-    parts.push("[non-text content omitted]");
-  }
-  return parts.join("\n");
-}
-function textOnly(content) {
-  if (content == null) return "";
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n");
-}
-function serializeConversation(messages) {
-  return messages.map((msg) => {
-    const time = formatTimestamp(msg.timestamp);
-    if (msg.role === "user") {
-      const text2 = textOnly(msg.content);
-      return `[User @ ${time}]: ${text2}`;
-    }
-    if (msg.role === "assistant") {
-      const body = textAndPlaceholders(msg.content, {
-        includeThinking: true,
-        omitRedactedThinking: true
-      }).split("\n").filter(Boolean).join("\n");
-      if (!body) return null;
-      return `[Assistant @ ${time}]: ${body}`;
-    }
-    const text = textOnly(msg.content);
-    return `[Tool result for ${msg.toolName} @ ${time}]: ${text}`;
-  }).filter((line) => line !== null).join("\n\n");
-}
-function nowTimestamp() {
-  return fmtLocal(/* @__PURE__ */ new Date());
-}
-var MAX_RECORD_CONTENT_CHARS = 1e4;
-function truncateRecordContent(content) {
-  if (content.length <= MAX_RECORD_CONTENT_CHARS) return content;
-  const head = content.slice(0, MAX_RECORD_CONTENT_CHARS);
-  const dropped = content.length - MAX_RECORD_CONTENT_CHARS;
-  return `${head} \u2026 [truncated ${dropped} chars]`;
-}
-function renderCustomMessage(entry, options) {
-  const time = options.recallFormat ? formatRecallTimestamp(entry.timestamp) : formatTimestamp(entry.timestamp);
-  const text = options.recallFormat ? textAndPlaceholders(entry.content) : typeof entry.content === "string" ? entry.content : Array.isArray(entry.content) ? entry.content.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n") : "";
-  if (options.recallFormat) {
-    const origin = entry.customType ? `Custom message (${entry.customType})` : "Custom message";
-    return `[${origin} @ ${time}]: ${text}`;
-  }
-  const tag = entry.customType ? `Custom (${entry.customType})` : "Custom";
-  return `[${tag} @ ${time}]: ${text}`;
-}
-function serializeBranchEntries(entries) {
-  const blocks = [];
-  for (const entry of entries) {
-    if (entry.type === "message" && entry.message) {
-      const part = serializeConversation([entry.message]);
-      if (part) blocks.push(part);
-      continue;
-    }
-    if (entry.type === "custom_message") {
-      blocks.push(renderCustomMessage(entry, { recallFormat: false }));
-      continue;
-    }
-    if (entry.type === "branch_summary" && typeof entry.summary === "string") {
-      const time = formatTimestamp(entry.timestamp);
-      blocks.push(`[Branch summary @ ${time}]: ${entry.summary}`);
-    }
-  }
-  return blocks.join("\n\n");
-}
-var SOURCE_OMISSION_MARKER = "\n\n[\u2026 middle omitted: source exceeds observer input budget; original source remains in the session ledger \u2026]\n\n";
-function truncateSourceBlockToTokenBudget(label, rendered, maxTokens) {
-  const required = `${label}
-${SOURCE_OMISSION_MARKER}`;
-  if (estimateStringTokens(required) > maxTokens) return void 0;
-  const full = `${label}
-${rendered}`;
-  if (estimateStringTokens(full) <= maxTokens) return full;
-  const maxChars = Math.max(1, maxTokens * 4);
-  const fixed = `${label}
-${SOURCE_OMISSION_MARKER}`;
-  const retainedChars = maxChars - fixed.length;
-  const headChars = Math.ceil(retainedChars / 2);
-  const tailChars = retainedChars - headChars;
-  return `${label}
-${rendered.slice(0, headChars)}${SOURCE_OMISSION_MARKER}${tailChars > 0 ? rendered.slice(-tailChars) : ""}`;
-}
-function isSourceRenderableEntry(entry) {
-  return entry.type === "message" || entry.type === "custom_message" || entry.type === "branch_summary";
-}
-function serializeSourceAddressedBranchEntries(entries, options = {}) {
-  const blocks = [];
-  const sourceEntryIds = [];
-  const truncatedSourceEntryIds = [];
-  let estimatedTokens = 0;
-  let coversUpToId;
-  let hasSubstantive = false;
-  for (const entry of entries) {
-    if (!entry.id || !isSourceRenderableEntry(entry)) continue;
-    const { text: rendered, omitted } = options.render?.(entry) ?? { text: serializeBranchEntries([entry]) };
-    if (!rendered.trim()) {
-      if (omitted) coversUpToId = entry.id;
-      continue;
-    }
-    const label = `[Source entry id: ${entry.id}]`;
-    const block = `${label}
-${rendered}`;
-    const separator = blocks.length > 0 ? "\n\n" : "";
-    const blockTokens = estimateStringTokens(`${separator}${block}`);
-    const maxTokens = options.maxTokens;
-    if (maxTokens !== void 0 && estimatedTokens + blockTokens > maxTokens) {
-      if (blocks.length > 0) break;
-      const excerpt = truncateSourceBlockToTokenBudget(label, rendered, maxTokens);
-      if (!excerpt) break;
-      blocks.push(excerpt);
-      sourceEntryIds.push(entry.id);
-      truncatedSourceEntryIds.push(entry.id);
-      coversUpToId = entry.id;
-      hasSubstantive ||= !omitted;
-      break;
-    }
-    blocks.push(block);
-    sourceEntryIds.push(entry.id);
-    coversUpToId = entry.id;
-    hasSubstantive ||= !omitted;
-    estimatedTokens += blockTokens;
-  }
-  const text = blocks.join("\n\n");
-  return {
-    text,
-    sourceEntryIds,
-    estimatedTokens: estimateStringTokens(text),
-    truncatedSourceEntryIds,
-    ...options.render && coversUpToId ? { coverage: { coversUpToId, omittedOnly: !hasSubstantive } } : {}
-  };
-}
-function renderRecallMessage(entry) {
-  if (!entry.message || typeof entry.message !== "object") return null;
-  const msg = entry.message;
-  const time = formatRecallTimestamp(msg.timestamp, entry.timestamp);
-  if (msg.role === "user") {
-    return `[User @ ${time}]: ${textAndPlaceholders(msg.content)}`;
-  }
-  if (msg.role === "assistant") {
-    const body = textAndPlaceholders(msg.content, {
-      includeThinking: true,
-      omitRedactedThinking: true
-    }).split("\n").filter(Boolean).join("\n");
-    if (!body) return null;
-    return `[Assistant @ ${time}]: ${body}`;
-  }
-  return `[Tool result: ${msg.toolName} @ ${time}]: ${textAndPlaceholders(msg.content)}`;
-}
-function renderRecallSourceEntry(entry) {
-  if (entry.type === "message") return renderRecallMessage(entry);
-  if (entry.type === "custom_message") return renderCustomMessage(entry, { recallFormat: true });
-  if (entry.type === "branch_summary" && typeof entry.summary === "string") {
-    const time = formatRecallTimestamp(entry.timestamp);
-    return `[Branch summary @ ${time}]: ${entry.summary}`;
-  }
-  return null;
-}
-function renderRecallSourceEntries(entries) {
-  return entries.map(renderRecallSourceEntry).filter((block) => block !== null && block.trim().length > 0).join("\n\n");
-}
-
 // src/agents/observer/agent.ts
 var RelevanceSchema = Type.Union([
   Type.Literal("low"),
@@ -2111,132 +2252,6 @@ ${conversation}`;
     return void 0;
   }
   return Array.from(accumulated.values());
-}
-
-// src/observer-input.ts
-import { posix } from "node:path";
-function record(value) {
-  return value && typeof value === "object" ? value : void 0;
-}
-function isSkillOrRulePath(path) {
-  const components = posix.normalize(path).split("/");
-  const name = components.pop() ?? "";
-  return name === "SKILL.md" || name === "AGENTS.md" || name === "CLAUDE.md" || name === "APPEND_SYSTEM.md" || /^agents-server[^/]*\.md$/.test(name) || name.endsWith(".md") && components.includes("skills");
-}
-function bashPrintPaths(command) {
-  const word = /&&|'[^'\r\n]*'|"[^"$`\\\r\n]*"|[\w/.~@%:+,=\-]+/y;
-  const tokens = [];
-  let position = 0;
-  while (position < command.length) {
-    const start = position;
-    while (command[position] === " " || command[position] === "	") position++;
-    if (position === command.length) break;
-    word.lastIndex = position;
-    const match = word.exec(command);
-    if (!match) return void 0;
-    const token = match[0];
-    if (tokens.length && start === position && token !== "&&" && tokens.at(-1) !== "&&") return void 0;
-    tokens.push(token);
-    position = word.lastIndex;
-  }
-  const unquote = (token) => token.startsWith("'") || token.startsWith('"') ? token.slice(1, -1) : token;
-  let cwd;
-  if (tokens[0] === "cd" && tokens[2] === "&&") {
-    cwd = unquote(tokens[1]);
-    if (!cwd || cwd.startsWith("-")) return void 0;
-    tokens.splice(0, 3);
-  }
-  if (tokens.includes("&&")) return void 0;
-  const [tool, ...args] = tokens.map(unquote);
-  if (tool === "head" || tool === "tail") {
-    if (args[0] === "-n" && /^[+-]?\d+$/.test(args[1] ?? "")) args.splice(0, 2);
-    else if (/^-\d+$/.test(args[0] ?? "")) args.shift();
-  } else if (tool === "sed") {
-    if (args.shift() !== "-n") return void 0;
-    if (args[0] === "-e") args.shift();
-    if (!/^(?:(?:\d+|\$)(?:,(?:\d+|\$))?)?p$/.test(args.shift() ?? "")) return void 0;
-  } else if (tool !== "cat") return void 0;
-  if (args[0] === "--") args.shift();
-  if (!args.length || args.some((path) => !path || path.startsWith("-"))) return void 0;
-  const paths = args.map((path) => cwd && !posix.isAbsolute(path) && !path.startsWith("~/") ? `${cwd}/${path}` : path);
-  return paths.every(isSkillOrRulePath) ? paths : void 0;
-}
-function omitSkillBlocks(text) {
-  const parts = [];
-  let hasOwnText = false;
-  let keptFrom = 0;
-  let next = 0;
-  while (next < text.length) {
-    const open = text.indexOf("<skill", next);
-    if (open === -1) break;
-    next = open + 6;
-    if (!/[\s>]/.test(text[next] ?? "")) continue;
-    const startOfBody = text.indexOf(">", next);
-    if (startOfBody === -1) break;
-    const close = text.indexOf("</skill>", startOfBody + 1);
-    if (close === -1) break;
-    const name = text.slice(next, startOfBody).match(/(?:^|\s)name\s*=\s*(?:"([^"]*)"|'([^']*)')/);
-    const skill = name?.[1] ?? name?.[2];
-    const before = text.slice(keptFrom, open);
-    hasOwnText ||= !!before.trim();
-    parts.push(before, skill ? `[skill ${skill} text left out]` : "[skill text left out]");
-    next = close + 8;
-    keptFrom = next;
-  }
-  if (!parts.length) return { text, omitted: false };
-  const after = text.slice(keptFrom);
-  parts.push(after);
-  return { text: parts.join(""), omitted: !hasOwnText && !after.trim() };
-}
-function serializeObserverInput(entries, branch, maxTokens) {
-  const printPaths = /* @__PURE__ */ new Map();
-  for (const entry of branch) {
-    if (entry.type !== "message") continue;
-    const message = record(entry.message);
-    if (message?.role !== "assistant" || !Array.isArray(message.content)) continue;
-    for (const item of message.content) {
-      const call = record(item);
-      if (call?.type !== "toolCall" || typeof call.id !== "string" || typeof call.name !== "string") continue;
-      const args = record(call.arguments);
-      const name = call.name.toLowerCase();
-      if (name === "read" && typeof args?.path === "string" && isSkillOrRulePath(args.path)) {
-        printPaths.set(call.id, [args.path]);
-      } else if (name === "bash" && typeof args?.command === "string") {
-        const paths = bashPrintPaths(args.command);
-        if (paths) printPaths.set(call.id, paths);
-      }
-    }
-  }
-  return serializeSourceAddressedBranchEntries(entries, { maxTokens, render: (entry) => {
-    if (entry.type === "custom_message" && entry.customType === "repo-skills") {
-      const skills = record(entry.details)?.skills;
-      const names = Array.isArray(skills) ? skills.filter((name) => typeof name === "string" && !!name) : [];
-      return { text: names.length ? names.map((name) => `[skill ${name} text left out]`).join("\n") : "[repo skill text left out]", omitted: true };
-    }
-    const message = entry.type === "message" ? record(entry.message) : void 0;
-    if (message?.role === "system") return { text: "", omitted: true };
-    if (message?.role === "user") {
-      let omitted = false;
-      let substantive = false;
-      const project = (text) => {
-        const result = omitSkillBlocks(text);
-        omitted ||= result.omitted;
-        substantive ||= !result.omitted && !!text.trim();
-        return result.text;
-      };
-      const content = typeof message.content === "string" ? project(message.content) : Array.isArray(message.content) ? message.content.map((block) => {
-        if (block?.type === "text" && typeof block.text === "string") return { ...block, text: project(block.text) };
-        substantive = true;
-        return block;
-      }) : message.content;
-      return { text: serializeBranchEntries([{ ...entry, message: { ...message, content } }]), omitted: omitted && !substantive };
-    }
-    if (message?.role === "toolResult" && message.isError === false && typeof message.toolCallId === "string") {
-      const paths = printPaths.get(message.toolCallId);
-      if (paths) return { text: paths.map((path) => `[text of ${path} left out: skill or rule file]`).join("\n"), omitted: true };
-    }
-    return { text: serializeBranchEntries([entry]) };
-  } });
 }
 
 // src/hooks/compaction-catch-up.ts
@@ -3235,18 +3250,18 @@ function realContextTokens(ctx) {
 function stageDue(entries, runtime, currentTokens, customType, rawEstimateFn, threshold) {
   if (rawEstimateFn(entries) >= threshold) return true;
   if (currentTokens !== void 0) {
-    const real = realTokensSinceAnchor(entries, customType, currentTokens);
+    const real = workerProviderGrowth(entries, customType, currentTokens);
     if (real !== void 0) return real >= threshold;
   }
   return false;
 }
 function stageTokens(entries, customType, currentTokens, rawEstimateFn) {
   const raw = rawEstimateFn(entries);
-  const real = currentTokens !== void 0 ? realTokensSinceAnchor(entries, customType, currentTokens) : void 0;
+  const real = currentTokens !== void 0 ? workerProviderGrowth(entries, customType, currentTokens) : void 0;
   return real !== void 0 ? Math.max(raw, real) : raw;
 }
 function anyStageDue(entries, runtime, currentTokens) {
-  return stageDue(entries, runtime, currentTokens, OM_OBSERVATIONS_RECORDED, rawTokensSinceObservationCoverage, runtime.config.observeAfterTokens) || stageDue(entries, runtime, currentTokens, OM_REFLECTIONS_RECORDED, observedTokensSinceReflectionCoverage, runtime.config.reflectAfterTokens);
+  return stageDue(entries, runtime, currentTokens, OM_OBSERVATIONS_RECORDED, observerSourceTokens, runtime.config.observeAfterTokens) || stageDue(entries, runtime, currentTokens, OM_REFLECTIONS_RECORDED, reflectorSourceTokens, runtime.config.reflectAfterTokens);
 }
 function shouldNotifyWorker(runtime, ctx) {
   return runtime.config.showWorkerNotifications && ctx.hasUI;
@@ -3558,7 +3573,7 @@ async function runConsolidationPipeline(pi, runtime, ctx) {
 }
 async function runObserverStage(pi, runtime, ctx, resolver) {
   const entries = ctx.sessionManager.getBranch();
-  const tokens = stageTokens(entries, OM_OBSERVATIONS_RECORDED, realContextTokens(ctx), rawTokensSinceObservationCoverage);
+  const tokens = stageTokens(entries, OM_OBSERVATIONS_RECORDED, realContextTokens(ctx), observerSourceTokens);
   if (tokens < runtime.config.observeAfterTokens) return "continue";
   const sessionMetadata = debugSessionMetadata(ctx);
   const sessionIdentity = sessionMetadata.sessionId ?? sessionMetadata.sessionFile;
@@ -3687,7 +3702,7 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
 }
 async function runReflectorStage(pi, runtime, ctx, resolver) {
   const entries = ctx.sessionManager.getBranch();
-  const reflectionTokens = stageTokens(entries, OM_REFLECTIONS_RECORDED, realContextTokens(ctx), observedTokensSinceReflectionCoverage);
+  const reflectionTokens = stageTokens(entries, OM_REFLECTIONS_RECORDED, realContextTokens(ctx), reflectorSourceTokens);
   if (reflectionTokens < runtime.config.reflectAfterTokens) return { outcome: "continue", sameRunReflections: [] };
   const observationCoverageId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
   if (!observationCoverageId) return { outcome: "continue", sameRunReflections: [] };
