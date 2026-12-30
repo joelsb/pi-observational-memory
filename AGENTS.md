@@ -38,7 +38,7 @@ extension and the host packages external — `scripts/build.js` explains why.
 
 ## Repo tools
 
-A script that serves this repo goes in `bin/` with one row in `tools.md`, never in `~/.agents`. `bin/om-context-window [provider/modelId]` prints the context window pi resolves for a model and the compaction budgets derived from it.
+`bin/om-context-window [provider/modelId]` prints the context window pi resolves for a model and the compaction budgets derived from it.
 
 ## Maintaining this file
 
