@@ -1391,10 +1391,13 @@ function createObserverProjection(branch) {
       if (print?.tool === message.toolName.toLowerCase()) resultPaths.set(entry.id, print.paths);
     }
     if (message?.role !== "assistant" || !Array.isArray(message.content)) continue;
+    const idsInMessage = /* @__PURE__ */ new Set();
     for (const item of message.content) {
       const call = record(item);
       if (call?.type !== "toolCall" || typeof call.id !== "string" || !call.id) continue;
       latestPrint.delete(call.id);
+      if (idsInMessage.has(call.id)) continue;
+      idsInMessage.add(call.id);
       if (typeof call.name !== "string") continue;
       const args = record(call.arguments);
       const tool = call.name.toLowerCase();

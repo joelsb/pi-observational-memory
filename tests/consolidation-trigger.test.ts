@@ -232,6 +232,33 @@ describe("V3 consolidation trigger", () => {
 		expect(chunk).not.toContain("Second rule body");
 	});
 
+	it.each([
+		["read", false], ["read", true], ["bash", false], ["bash", true],
+	] as const)("keeps every parallel result for an ambiguous %s id (rule first: %s)", async (tool, ruleFirst) => {
+		const work = tool === "read" ? { path: "src/a.ts" } : { command: "npm test" };
+		const rule = tool === "read" ? { path: "AGENTS.md" } : { command: "cat AGENTS.md" };
+		const call = (args: object) => ({ type: "toolCall", id: "reused", name: tool, arguments: args });
+		const result = (id: string, text: string) => rawMessage(id, "", { message: {
+			role: "toolResult", toolName: tool, toolCallId: "reused", isError: false, content: [{ type: "text", text }],
+		} });
+		const { fireTurnEnd, runLaunchedWork } = setup({ entries: [
+			rawMessage("parallel", "", { message: { role: "assistant", content: (ruleFirst ? [rule, work] : [work, rule]).map(call) } }),
+			result("first", ruleFirst ? "First rule body" : "First work body"),
+			result("second", ruleFirst ? "Second work body" : "Second rule body"),
+			rawMessage("next", "", { message: { role: "assistant", content: [call(rule)] } }),
+			result("third", "Later unambiguous rule body"),
+		], reflectAfterTokens: 1000 });
+
+		fireTurnEnd();
+		await runLaunchedWork();
+
+		const chunk: string = mockAgents.runObserver.mock.calls[0]?.[0].chunk;
+		expect(chunk).toContain(ruleFirst ? "Second work body" : "First work body");
+		expect(chunk).toContain(ruleFirst ? "First rule body" : "Second rule body");
+		expect(chunk).not.toContain("Later unambiguous rule body");
+		expect(chunk).toContain('[text of "AGENTS.md" left out: skill or rule file]');
+	});
+
 	it("omits pure bash prints but keeps mixed commands, failures and skill edits", async () => {
 		const calls = [
 			{ id: "print", name: "Bash", arguments: { command: "cd ./skills/alpha && sed -n '1,10p' reference.md" } },

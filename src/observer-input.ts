@@ -127,11 +127,14 @@ export function createObserverProjection(branch: RenderableEntry[]): (entry: Ren
 			if (print?.tool === message.toolName.toLowerCase()) resultPaths.set(entry.id, print.paths);
 		}
 		if (message?.role !== "assistant" || !Array.isArray(message.content)) continue;
+		const idsInMessage = new Set<string>();
 		for (const item of message.content) {
 			const call = record(item);
 			if (call?.type !== "toolCall" || typeof call.id !== "string" || !call.id) continue;
-			// Overwrite the match even when the new call is not a print.
+			// Clear stale matches and leave reused ids from this message ambiguous.
 			latestPrint.delete(call.id);
+			if (idsInMessage.has(call.id)) continue;
+			idsInMessage.add(call.id);
 			if (typeof call.name !== "string") continue;
 			const args = record(call.arguments);
 			const tool = call.name.toLowerCase();
